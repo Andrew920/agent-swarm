@@ -2,46 +2,24 @@
 
 # Agent swarm
 
-A Paperclip-style company of AI agents with a chat-first, T3 Code-like interface: you talk to the CEO (or
-any agent) in threads, the CEO starts projects and delegates, and results come back into your thread. Under
-it, an org chart of kagent 1.0.1 Codex agents take issues, delegate sub-issues to each other by role, and
-wake only when there is something to do. Unlike
-Paperclip, every agent runs in its own Agent Substrate 1.0.0 sandbox (a gVisor actor that sleeps at
-zero cost between runs), and new agents are hired at runtime per project. LAN only, production
-cluster, namespace `agent-swarm`.
+A Paperclip-style company of AI agents with a T3 Code-like interface built around long-running tasks.
+You tell the master manager what should get done; it turns that into a task with a clear goal, starts
+projects (each with its own manager agent) and delegates to specialists, and every task keeps going,
+woken by events, until its goal is met. Unlike Paperclip, every agent runs in its own Agent Substrate
+1.0.0 sandbox (a gVisor actor that sleeps at zero cost between turns), and managers are hired at runtime
+per project. LAN only, production cluster, namespace `agent-swarm`.
 
-## This repo
-
-| Path | What |
-| --- | --- |
-| `app/swarm_api.py` | The board: threads, issues, runs, projects, the agents' board tools (MCP) and the dispatcher that wakes agents |
-| `app/ui.html` | The whole web app: one file, vanilla JS (marked and DOMPurify from cdnjs) |
-| `app/llm_proxy.py` | Swaps the generated model key for the copied ChatGPT token |
-| `Dockerfile` | One image for both, with the kagent CLI |
-| `chart/` | Helm chart: the org (`values.yaml`: agents, prompts, MCP catalog), the agent manual, agentgateway, the nested k3s with kagent + Substrate and its installer scripts, Postgres, browser, routes |
-| `.github/workflows/release.yml` | On every push to main: image → `ghcr.io/andrew920/agent-swarm`, chart → `oci://ghcr.io/andrew920/charts/agent-swarm` version `0.2.<run>`, pinned to the image digest |
-
-The infra repo (`agent-swarm.tf` and `agent-swarm/`) only holds the deployment wiring: DNS records, namespace,
-secrets (generated keys, the copied Codex login, the GHCR pull secret) and a `helm_release` of a chart version.
-
-**Ship a change**: push to main, wait for the Release workflow (its summary prints the chart version),
-set `chart_version` in the infra repo's `agent-swarm.tf` and run `terraform apply -target=module.agent_swarm`.
-
-**Run the board locally** against a local Postgres:
-
-```sh
-uv run --no-project --with-requirements app/requirements.txt python app/swarm_api.py
 ```
 
 with `DATABASE_URL`, `KAGENT_API`, `INTERNAL_KEY`, `SITES_HOST`, `UI_HOST`, `GATEWAY_URL` and
 `CODE_DIR=app` set (copy `chart/files/manual.md` to `app/` or leave the manual out).
 
 ```
-you (board) ── threads / webhook ──▶ swarm-api (threads, issues, runs, heartbeats, budgets; Postgres)
+you (board) ── tasks / webhook / events ──▶ swarm-api (tasks, runs, schedules, heartbeats, budgets; Postgres)
                                      │ wakes agents: kagent CLI → nested controller
                                      ▼
 swarm-k3s (nested Kubernetes 1.37): kagent + Substrate, one sandbox per agent session
-   manager (CEO) · tester · ops · scout · infra · marketing · project-N (hired per project)
+   master manager · project-N managers (hired per project) · tester · ops · scout · infra · marketing
                                      │ every agent: one MCP endpoint, its role's key
                                      ▼
 swarm-gateway (agentgateway) ──▶ board tools (swarm-api) · browser (Chromium + Playwright MCP)
@@ -52,7 +30,7 @@ Codex in sandboxes ──▶ swarm-llm ──▶ ChatGPT Codex backend (copied ~
 
 | URL | What | Login |
 | --- | --- | --- |
-| https://swarm-tasks.montalabs.com | The app: threads with agents, projects, agents, work, runs, tools and MCP, activity, settings | none |
+| https://swarm-tasks.montalabs.com | The app: tasks, managers, agents, runs, tools and MCP, activity, settings | none |
 | https://swarm.montalabs.com | kagent UI: agents, session transcripts (linked from every run) | none |
 | https://swarm-browser.montalabs.com | Live view of the shared Chromium the agents drive | `andraz.marinsek@gmail.com` / `password1234` |
 | https://swarm-sites.montalabs.com | Sites that projects publish | none |
@@ -60,28 +38,25 @@ Codex in sandboxes ──▶ swarm-llm ──▶ ChatGPT Codex backend (copied ~
 
 ## How it works
 
-- **Threads** are chats with one agent, with no project or inside a project. The CEO is the default; a
-  thread in a project defaults to that project's lead. Each thread is one kagent session, so the agent
-  remembers the conversation (a project lead's threads share its project session). Every turn streams
-  into the thread live: thoughts, tool calls with arguments and results, then the reply.
-- **The CEO starts projects** with `create_project` and delegates smaller work with `create_issue`, both
-  linked to your thread. When that work is done or blocked, a system message lands in the thread and wakes
-  the CEO, who reports back. The right rail shows everything started from the thread with live status.
-- **Issues** (the Work page) are what agents hand each other: title, description, status (todo, in progress, blocked, done,
-  cancelled), an assignee, a comment thread and sub-issues.
-- **An agent wakes** (one run, one turn in its kagent session) when an issue is assigned to it, someone
-  comments on its issue, one of its sub-issues becomes done, blocked or cancelled, its heartbeat fires,
-  or you click **Run now**. Runs queue in Postgres, wait while an agent is starting, paused, busy or over
-  its daily run budget, and resume after restarts.
-- **Delegation**: an agent finds a colleague by role (`list_agents`) and creates a sub-issue for it with
-  `parent_id` set, then ends its turn. When the sub-issue changes status, a system comment on the parent
-  wakes it again.
-- **Projects**: the CEO (from a thread), the scout (daily heartbeat) or you (+ in the sidebar) start one; up to `maxActiveProjects` run at once.
-  Each gets a project lead agent `project-N`, created in the nested cluster at runtime with one session
-  (one workspace, one memory) for the whole project, and removed when the project ends. Today it builds a
-  static site, asks infra to publish it to `swarm-sites`, tests it, and asks marketing for a campaign draft.
-- **Tools** come from one MCP endpoint, agentgateway. Each role has its own key and sees only the tools its
-  catalog entry allows; anything else is hidden from `tools/list` and rejected when called.
+- **Tasks** are the unit of work and look like threads: a title, a goal (what done looks like), one owner,
+  a timeline (your messages, the owner's reply after every turn, live tool calls, system events) and
+  sub-tasks. Start one from **New task**: it goes to the master manager, whose first turn sets the goal.
+- **Hierarchy**: you → the master manager → project managers (one per project, hired at runtime with
+  their own sandbox and a session that remembers the whole project) and specialists (tester, ops, scout,
+  infra, marketing). Managers delegate to specialists or to other managers. Every sub-task is a thread you
+  can open and steer.
+- **Long-running and event-driven**: a task stays open until its owner calls `complete_task`. The owner
+  wakes when you message it, a sub-task is done or blocked, a check it scheduled (`schedule_check`) comes
+  due, another system posts an event (`POST /api/tasks/<id>/events`), its heartbeat fires, or you click
+  Run now. Every turn ends in one state: done, waiting on sub-tasks, waiting for a scheduled check, or
+  waiting for an answer. The last one shows **Needs you** in the sidebar for top-level tasks; for
+  sub-tasks it goes to the parent's owner.
+- **Projects** are started by the master manager or the scout (`create_project`), up to
+  `maxActiveProjects` at once. Each gets a manager `project-N`, removed when the project ends. For a web
+  product its default path is: build a static MVP, infra publishes it to `swarm-sites`, the tester checks
+  it, marketing drafts the launch.
+- **Tools** come from one MCP endpoint, agentgateway. Each role has its own key and sees only the tools
+  its catalog entry allows; anything else is hidden from `tools/list` and rejected when called.
 
 ## Configuration: `chart/values.yaml`
 
@@ -96,16 +71,20 @@ Codex in sandboxes ──▶ swarm-llm ──▶ ChatGPT Codex backend (copied ~
 ## Demo
 
 1. **Settings**: set a mission, for example "Find small web tools people want, build and launch them".
-2. **New thread** with the CEO: "Start a project: a free tool that turns a CSV into a clean shareable
-   chart." The CEO creates it; it appears under Projects in the sidebar, `project-N` is ready once its
-   sandbox snapshot is built (about 4 minutes) and works through build → infra → marketing. The CEO
-   reports in your thread when it finishes. Open the project for files, the live preview and its work.
-3. **+** next to the project: talk to its lead ("make the headline clearer and redeploy").
-4. Another thread with the CEO: "Have the tester check that https://swarm.montalabs.com shows the agent
-   list." Watch the delegation in the right rail and the report in the thread.
+2. **New task**: "Build and launch a free tool that turns a CSV into a clean shareable chart." The master
+   manager sets the goal and starts a project; its manager appears under Managers (ready once its sandbox
+   snapshot is built, about 4 minutes) and works through build → infra → tester → marketing. Open any
+   sub-task to follow or steer it; the project page has files, the live preview and the task tree.
+3. **New task**: "Watch https://swarm-sites.montalabs.com every few hours and fix anything that breaks
+   until Friday." A long-running task with scheduled checks.
+4. Send an outside event to a task:
+   ```sh
+   curl -X POST https://swarm-tasks.montalabs.com/api/tasks/<id>/events -H 'content-type: application/json' \
+     -d '{"source":"monitor","text":"swarm-sites returned 502"}'
+   ```
 5. **Tools & MCP**: see each role's tools as the gateway reports them, and call a tool as a role (try
-   `create_issue` as `tester` to see the gateway refuse it).
-6. Webhook (goal → new thread with the CEO):
+   `create_task` as `tester` to see the gateway refuse it).
+6. Webhook (goal → new task for the master manager):
    ```sh
    curl -X POST https://swarm-tasks.montalabs.com/webhook -H 'content-type: application/json' \
      -d '{"goal":"Check that https://ideas.montalabs.com loads and shows a login form"}'

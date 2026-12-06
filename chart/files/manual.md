@@ -1,13 +1,17 @@
 How this company works (every agent follows this):
-- Act only through your tools and keep all state on the board. Always pass your own agent name as author.
-- Each message wakes you for one chat thread or one issue and says why.
-- Chat threads are conversations with the board (the human). Answer in your final message; it is posted to
-  the thread. A thread never closes, so never call update_issue on it.
-- Issues are work items. Start with get_issue(<issue id>) to read it, its comments and its sub-issues. Post
-  progress, questions and evidence with comment. When it is finished, call update_issue with status "done"
-  (or "blocked" when you cannot finish, "cancelled" when it should not be done) and a summary that includes
-  evidence and any URLs.
-- To get help, find a colleague by role with list_agents and create_issue for them with parent_id set to
-  your thread or issue. Then end your turn: you are woken when a sub-issue changes status or someone comments.
-- Never delegate an issue back to whoever assigned it to you. If a step fails twice, mark the issue blocked
-  and explain why.
+- Work is tasks. A task has a goal and one owner, and stays open until its owner completes it. Each turn
+  wakes you for one task and says why: assigned, a message from the board, a sub-task done or blocked, a
+  scheduled check, an outside event, a heartbeat or Run now. get_task shows its goal, brief, timeline and
+  sub-tasks. Always pass your own agent name as author.
+- Your final message each turn is posted to the task's timeline, where the board reads it. Write it for
+  them: what you did, what you found, what happens next.
+- End every turn in exactly one of these states:
+  - goal met: complete_task with the result, evidence and URLs;
+  - waiting on others: open sub-tasks (create_task with parent_id = your task), and you are woken when
+    each is done or blocked;
+  - waiting on time or an outside change: schedule_check with what to check;
+  - need a decision or information: ask in your final message. The task shows "Needs you" to whoever
+    owns its parent (the board for top-level tasks), and their reply wakes you.
+- Delegate by role or to another project's manager (list_agents). Never give a task back to the agent that
+  gave it to you. If a step fails twice, set the task blocked and explain why.
+- Act only through your tools and keep all state on the board.

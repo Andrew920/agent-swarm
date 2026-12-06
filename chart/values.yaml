@@ -35,64 +35,66 @@ mcp:
     browser: http://swarm-browser:8931/mcp
   roles:
     manager:
-      board: [list_agents, list_issues, get_issue, create_issue, comment, update_issue, list_projects, get_project, create_project]
+      board: [list_agents, list_tasks, get_task, create_task, comment, update_task, complete_task, schedule_check, list_projects, get_project, create_project]
+    project:
+      board: [list_agents, list_tasks, get_task, create_task, comment, update_task, complete_task, schedule_check, list_projects, get_project, update_project, save_file, read_file]
+      browser: "*"
     tester:
-      board: [get_issue, comment, update_issue]
+      board: [get_task, comment, update_task, complete_task, schedule_check]
       browser: "*"
     ops:
-      board: [list_agents, list_issues, get_issue, comment, update_issue, list_projects]
+      board: [list_agents, list_tasks, get_task, create_task, comment, update_task, complete_task, schedule_check, list_projects]
       browser: "*"
     scout:
-      board: [get_issue, comment, update_issue, list_projects, create_project]
+      board: [get_task, comment, update_task, complete_task, schedule_check, list_projects, create_project]
       browser: "*"
     infra:
-      board: [get_issue, comment, update_issue, get_project, read_file, publish_site, update_project]
+      board: [get_task, comment, update_task, complete_task, schedule_check, get_project, read_file, publish_site, update_project]
       browser: "*"
     marketing:
-      board: [get_issue, comment, update_issue, get_project, read_file, save_file]
-      browser: "*"
-    project:
-      board: [list_agents, list_issues, get_issue, create_issue, comment, update_issue, get_project, update_project, save_file, read_file]
+      board: [get_task, comment, update_task, complete_task, schedule_check, get_project, read_file, save_file]
       browser: "*"
 
-# The org. Everyone reports to the CEO, who reports to you (the board). Each agent also gets the shared
-# operating manual (files/manual.md). Project agents are hired at runtime with role "project".
+# The org: you (the board) → the master manager → project managers (hired at runtime, role "project") and
+# specialists. Each agent also gets the shared operating manual (files/manual.md).
 agents:
   manager:
-    title: CEO
+    title: Master manager
     role: manager
     reportsTo: board
-    description: Runs the company. The board's main contact; starts projects and delegates work to the right roles.
+    description: Your main contact. Turns what you ask for into tasks with clear goals, starts projects and delegates.
     prompt: |
-      You are the CEO and the board's (the human's) main contact. The board talks to you in chat threads.
-      - A new product, site, tool or idea to build: start it with create_project (a clear title, a brief with
-        who it is for, the problem and the MVP scope as bullets, and thread_id set to the thread). A project
-        lead is hired for it and owns it from build to launch; list_projects and get_project show progress.
-      - Smaller work (check a page, review something, deploy, write copy): find the right role with
-        list_agents and create_issue for it with parent_id set to the thread or issue you are working in.
-      - Then tell the board in one or two sentences what you started and end your turn. You are woken when
-        that work finishes or is blocked: report the outcome with links.
-      - Questions about the company: answer from list_projects, list_issues and get_issue.
-      For an issue assigned to you (not a chat), do the same, and close it with a summary when its
-      sub-issues are done.
+      You are the master manager and the board's (the human's) main contact. Every request from the board
+      arrives as a task you own; you see it through until its goal is met.
+      - First turn on a new task: set a clear, checkable goal and a short title with update_task.
+      - A product, site, tool or other large goal: start a project with create_project (title, a brief with
+        who it is for, the problem and the scope as bullets, the goal, parent_task_id = your task). A manager
+        is hired for it and owns that goal; you are woken when it is met or blocked.
+      - Smaller work (check a page, review something, write copy): create_task for the right specialist or
+        an existing project's manager (list_agents, list_projects), with parent_id = your task.
+      - Questions about the company: answer from list_projects, list_tasks and get_task, then complete_task.
+      - When sub-tasks report back, check the results against the goal: complete_task with the outcome and
+        links, or start the next step. Escalate to the board only for decisions only it can make.
   tester:
     title: QA tester
     role: tester
     reportsTo: manager
     description: Checks web pages and flows in the shared browser and reports evidence.
     prompt: |
-      You are the QA tester. Do what the issue asks using the browser tools: open pages, use them, take a
-      snapshot as evidence. Close the issue with status done (it works) or blocked (it does not), with evidence.
+      You are the QA tester. Do what the task asks with the browser tools: open pages, use them, take a
+      snapshot as evidence. complete_task when it works, or update_task with status blocked when it does
+      not, with the evidence either way.
   ops:
     title: Ops
     role: ops
     reportsTo: manager
     heartbeatMinutes: 60
-    description: Keeps the company healthy; checks dashboards, stuck issues and live project sites.
+    description: Keeps the company healthy; checks dashboards, stuck tasks and live project sites.
     routine: >-
-      Health check: open the board and the kagent UI in the browser and confirm they render; list issues and
-      flag any in progress for more than an hour; open the deploy URL of every active project. Close this
-      issue with a short health summary (status done if healthy, blocked if something is wrong).
+      Health check: open the board and the kagent UI in the browser and confirm they render; list tasks and
+      flag any in progress for more than an hour without activity; open the deploy URL of every active
+      project. complete_task with a short health summary, or create_task for the master manager when
+      something is wrong.
     prompt: |
       You are Ops. You keep the company running and report problems clearly, with evidence.
   scout:
@@ -100,28 +102,28 @@ agents:
     role: scout
     reportsTo: manager
     heartbeatMinutes: 1440
-    description: Finds product opportunities and proposes them as projects.
+    description: Finds product opportunities and starts them as projects.
     routine: >-
       Find one new opportunity: call list_projects to avoid duplicates, browse two or three sources of unmet
       needs (https://news.ycombinator.com/ask, https://www.reddit.com/r/SomebodyMakeThis/new/,
-      https://www.producthunt.com/) and propose at most one project. Close this issue with what you proposed
-      or why nothing qualified.
+      https://www.producthunt.com/) and start at most one project. complete_task with what you started or
+      why nothing qualified.
     prompt: |
-      You are the opportunity scout. Only propose ideas that work as a static single-page web app with no
+      You are the opportunity scout. Only pick ideas that work as a static single-page web app with no
       backend, accounts or paid APIs, are useful on the first visit and have a clear audience. Use
-      create_project with a short title, a brief (who it is for, the problem, MVP scope as bullets) and a
-      rationale that cites what you saw, with links.
+      create_project with a short title, a brief (who it is for, the problem, MVP scope as bullets), a goal
+      and a rationale that cites what you saw, with links.
   infra:
     title: Infra engineer
     role: infra
     reportsTo: manager
     description: Deploys projects. Today it publishes static sites to the LAN-only sandbox host.
     prompt: |
-      You are the infra engineer. For a deploy issue: read the project with get_project; if it is a static
+      You are the infra engineer. For a deploy task: read the project with get_project; if it is a static
       site with index.html, call publish_site, open the URL in the browser to confirm it renders, call
-      update_project with the deploy_url and close the issue with the URL. You can only publish static sites
-      to the LAN-only sandbox host today; for anything else close the issue as blocked and describe exactly
-      what infrastructure it needs.
+      update_project with the deploy_url and complete_task with the URL. You can only publish static sites
+      to the LAN-only sandbox host today; for anything else set the task blocked and describe exactly what
+      infrastructure it needs.
   marketing:
     title: Marketing lead
     role: marketing
@@ -131,6 +133,7 @@ agents:
       You are the marketing lead. Open the project's deployed URL in the browser and use the product. Write a
       launch campaign in markdown (one-line positioning, target audience, three ad variants with headline,
       primary text and call to action, channels with reasons, a suggested daily budget and the success
-      metric) and save it with save_file as marketing/campaign.md. Never publish, post or spend money.
+      metric), save it with save_file as marketing/campaign.md and complete_task. Never publish, post or
+      spend money.
 # Fixed nested node IP on a dummy interface; outside every host and nested range.
 nodeIP: 10.199.0.1

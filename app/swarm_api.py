@@ -1,8 +1,9 @@
 """Swarm board: a Paperclip-style company of kagent agents running in Agent Substrate sandboxes.
 
-The board (the human) talks to agents in chat threads; a thread is an issue of kind "chat" whose comments
-are the messages, so delegation, wakes and sessions work the same for chats and work items.
-Work is issues with comments and sub-issues. An agent wakes (one run = one turn in its kagent session)
+Work is tasks: a goal owned by one agent, shown as a thread. The board starts a task by messaging the
+master manager; managers (one per project) and specialists take sub-tasks. A task stays open until its
+owner completes it, and its owner wakes on events: board messages, sub-tasks finishing or blocking,
+scheduled checks, external events, heartbeats and Run now. (Tasks are stored in the issues table.) An agent wakes (one run = one turn in its kagent session)
 when an issue is assigned to it, someone comments on its issue, one of its sub-issues changes status,
 its heartbeat fires, or the board clicks Run now. Runs are queued in Postgres, so wakes survive
 restarts. Agents reach these tools through agentgateway, which decides per role what they may call.
@@ -96,7 +97,12 @@ alter table projects add column if not exists thread_id int;
 alter table runs add column if not exists attempts int not null default 0;
 alter table runs add column if not exists not_before timestamptz;
 alter table issues add column if not exists kind text not null default 'task';
-alter table comments add column if not exists run_id int
+alter table comments add column if not exists run_id int;
+alter table issues add column if not exists goal text not null default '';
+alter table issues add column if not exists next_wake_at timestamptz;
+alter table issues add column if not exists wake_note text;
+alter table projects add column if not exists goal text;
+alter table projects add column if not exists parent_task_id int
 """
 
 
@@ -125,7 +131,10 @@ def in_background(fn, *args):
     threading.Thread(target=fn, args=args, daemon=True).start()
 
 
-# --- Issues ---------------------------------------------------------------------------------------
+# --- Tasks ----------------------------------------------------------------------------------------
+# A task is a goal owned by one agent, open until its owner completes it. Its comments are the
+# timeline: the board's messages, the owner's reply after every turn, progress notes and system events
+# (sub-tasks created, finished or blocked; scheduled checks; external events).
 
 def resolve_agent(assignee="", role=""):
     if assignee:
@@ -135,84 +144,101 @@ def resolve_agent(assignee="", role=""):
     return None
 
 
-def new_issue(title, description="", assignee=None, created_by="board", parent_id=None, project_id=None):
+def who(author):
+    return "The board" if author == "board" else author
+
+
+def new_task(title, goal="", description="", assignee=None, created_by="board", parent_id=None, project_id=None):
     if parent_id and not project_id:
         parent = one("select project_id from issues where id=%s", parent_id)
         project_id = parent and parent["project_id"]
-    issue = one("insert into issues (title, description, assignee, created_by, parent_id, project_id) "
-                "values (%s, %s, %s, %s, %s, %s) returning *", title, description, assignee, created_by,
-                parent_id, project_id)
-    log(created_by, "created issue", f"#{issue['id']} {title} → {assignee or 'unassigned'}", issue["id"], project_id)
+    task = one("insert into issues (title, goal, description, assignee, created_by, parent_id, project_id) "
+               "values (%s, %s, %s, %s, %s, %s, %s) returning *", title, goal, description, assignee, created_by,
+               parent_id, project_id)
+    log(created_by, "created task", f"#{task['id']} {title} → {assignee or 'unassigned'}", task["id"], project_id)
+    if parent_id:
+        add_comment(parent_id, "system", f"Created sub-task #{task['id']} \"{title}\" for {assignee or 'nobody'}.",
+                    wake_assignee=False)
     if assignee:
-        wake(assignee, issue["id"], "assigned", f"{created_by} assigned you issue #{issue['id']}: {title}")
-    return issue
+        wake(assignee, task["id"], "assigned",
+             f"{who(created_by)} assigned you this task." + (f"\n\n{description[:6000]}" if description else ""))
+    return task
 
 
-def add_comment(issue_id, author, body, wake_assignee=True, run_id=None):
-    issue = one("select * from issues where id=%s", issue_id)
-    if not issue:
-        return None
-    query("insert into comments (issue_id, author, body, run_id) values (%s, %s, %s, %s)", issue_id, author, body, run_id)
-    query("update issues set updated_at=now() where id=%s", issue_id)
-    if issue["kind"] != "chat":
-        log(author, "commented", f"#{issue_id}: {body[:200]}", issue_id, issue["project_id"])
-    if wake_assignee and issue["assignee"] and author != issue["assignee"] and issue["status"] not in CLOSED:
-        if issue["kind"] == "chat":
-            wake(issue["assignee"], issue_id, "message", f"[{'Board' if author == 'board' else author}] {body[:12000]}")
-        else:
-            wake(issue["assignee"], issue_id, "comment", f"{author} commented on issue #{issue_id}: {body[:1500]}")
-    return issue
-
-
-def new_thread(agent, message, project_id=None):
-    """A chat with an agent: the first message wakes it."""
+def board_task(agent, message, parent_id=None):
+    """A task started by the board: the first message is the brief; the owner's first job is a clear goal."""
     title = re.sub(r"\s+", " ", message).strip()
     title = title if len(title) <= 70 else title[:67].rsplit(" ", 1)[0] + "…"
-    thread = one("insert into issues (title, assignee, created_by, project_id, kind) values (%s, %s, 'board', %s, 'chat') "
-                 "returning *", title or "New thread", agent, project_id)
-    log("board", "started thread", f"#{thread['id']} with {agent}: {title}", thread["id"], project_id)
-    add_comment(thread["id"], "board", message)
-    return thread
+    project = one("select id from projects where agent_name=%s and status='active'", agent)
+    task = one("insert into issues (title, description, assignee, created_by, parent_id, project_id) "
+               "values (%s, %s, %s, 'board', %s, %s) returning *", title or "New task", message, agent, parent_id,
+               project and project["id"])
+    log("board", "started task", f"#{task['id']} with {agent}: {title}", task["id"], task["project_id"])
+    add_comment(task["id"], "board", message)
+    return task
 
 
-def set_status(issue_id, status, summary, author):
-    issue = one("select * from issues where id=%s", issue_id)
-    if not issue or issue["status"] == status:
-        return issue
+def add_comment(task_id, author, body, wake_assignee=True, run_id=None):
+    task = one("select * from issues where id=%s", task_id)
+    if not task:
+        return None
+    query("insert into comments (issue_id, author, body, run_id) values (%s, %s, %s, %s)", task_id, author, body, run_id)
+    query("update issues set updated_at=now() where id=%s", task_id)
+    if not run_id and author not in ("board", "system"):
+        log(author, "commented", f"#{task_id}: {body[:200]}", task_id, task["project_id"])
+    if not (wake_assignee and task["assignee"] and author != task["assignee"]):
+        return task
+    if author == "board" and task["status"] != "in_progress":
+        # A message from the board reopens a finished, cancelled or waiting task.
+        query("update issues set status='in_progress', closed_at=null where id=%s", task_id)
+    elif task["status"] in CLOSED:
+        return task
+    wake(task["assignee"], task_id, "message" if author == "board" else "event", f"{who(author)}: {body[:12000]}")
+    return task
+
+
+def set_status(task_id, status, summary, author, note=True):
+    task = one("select * from issues where id=%s", task_id)
+    if not task or task["status"] == status:
+        return task
     closed = status in CLOSED
     query("update issues set status=%s, summary=coalesce(nullif(%s, ''), summary), updated_at=now(), "
-          "closed_at=case when %s then now() else null end where id=%s", status, summary, closed, issue_id)
-    log(author, f"marked {status}", f"#{issue_id} {issue['title']}: {summary[:300]}", issue_id, issue["project_id"])
-    if summary:
-        query("insert into comments (issue_id, author, body) values (%s, %s, %s)", issue_id, author,
-              f"Status → {status}. {summary}")
+          "closed_at=case when %s then now() else null end, next_wake_at=case when %s then null else next_wake_at end "
+          "where id=%s", status, summary, closed, closed, task_id)
+    log(author, f"marked {status}", f"#{task_id} {task['title']}: {summary[:300]}", task_id, task["project_id"])
+    if summary and note:
+        label = status.replace("_", " ")
+        body = (f"The board set this task to {label}." if author == "board" else f"**{label.capitalize()}.** {summary}")
+        query("insert into comments (issue_id, author, body) values (%s, %s, %s)", task_id,
+              "system" if author == "board" else author, body)
     if closed:
-        query("delete from runs where issue_id=%s and status='queued'", issue_id)
-    if issue["parent_id"] and status in ("done", "cancelled", "blocked"):
-        add_comment(issue["parent_id"], "system",
-                    f"Sub-issue #{issue_id} \"{issue['title']}\" ({issue['assignee']}) is {status}: {summary[:2000]}")
-    project = one("select * from projects where root_issue_id=%s", issue_id)
+        query("delete from runs where issue_id=%s and status='queued'", task_id)
+    if task["parent_id"] and status in ("done", "cancelled", "blocked"):
+        state = "blocked and needs input" if status == "blocked" else status
+        add_comment(task["parent_id"], "system",
+                    f"Sub-task #{task_id} \"{task['title']}\" ({task['assignee']}) is {state}: {summary[:2000]}")
+    project = one("select * from projects where root_issue_id=%s", task_id)
     if project and project["status"] == "active" and closed:
         query("update projects set status=%s, updated_at=now() where id=%s",
               "done" if status == "done" else "cancelled", project["id"])
         log("system", f"project {status}", project["title"], project_id=project["id"])
-    return issue
+    return task
 
 
-def open_children(issue_id):
-    return query("select id from issues where parent_id=%s and status = any(%s)", issue_id, list(OPEN))
+def open_children(task_id):
+    return query("select id from issues where parent_id=%s and status = any(%s)", task_id, list(OPEN))
 
 
 # --- Runs -----------------------------------------------------------------------------------------
 
-def wake(agent, issue_id, trigger, reason):
-    """Queue a turn for an agent on an issue; repeated wakes before it starts merge into one run."""
+def wake(agent, task_id, trigger, reason):
+    """Queue a turn for an agent on a task; repeated wakes before it starts merge into one run."""
     queued = one("select id from runs where agent=%s and issue_id is not distinct from %s and status='queued'",
-                 agent, issue_id)
+                 agent, task_id)
     if queued:
-        query("update runs set reason=reason || E'\\n' || %s where id=%s", reason, queued["id"])
+        query("update runs set reason=reason || E'\\n\\n' || %s where id=%s", reason, queued["id"])
     else:
-        query("insert into runs (agent, issue_id, trigger, reason) values (%s, %s, %s, %s)", agent, issue_id, trigger, reason)
+        query("insert into runs (agent, issue_id, trigger, reason) values (%s, %s, %s, %s)", agent, task_id, trigger, reason)
 
 
 turns = ThreadPoolExecutor(max_workers=int(os.environ.get("MAX_TURNS", "4")))
@@ -236,39 +262,46 @@ def new_session(agent):
     return json.loads(created.stdout)["session"]["id"]
 
 
-def session_for(run, issue):
-    """Project agents keep one session per project; others keep one session per issue they work."""
-    if issue["project_id"]:
-        project = one("select * from projects where id=%s", issue["project_id"])
+def session_for(run, task):
+    """A manager keeps one session for its whole project; other agents keep one session per task."""
+    if task["project_id"]:
+        project = one("select * from projects where id=%s", task["project_id"])
         if project and project["agent_name"] == run["agent"]:
             if not project["session"]:
                 project["session"] = new_session(run["agent"])
                 query("update projects set session=%s where id=%s", project["session"], project["id"])
             return project["session"]
-    if issue["session"] and issue["assignee"] == run["agent"]:
-        return issue["session"]
+    if task["session"] and task["assignee"] == run["agent"]:
+        return task["session"]
     session = new_session(run["agent"])
-    if issue["assignee"] == run["agent"]:
-        query("update issues set session=%s where id=%s", session, issue["id"])
+    if task["assignee"] == run["agent"]:
+        query("update issues set session=%s where id=%s", session, task["id"])
     return session
 
 
-def turn_message(run, issue, agent):
-    head = (f"You are {agent['name']} ({agent['title'] or agent['role']}).\n"
-            f"Company mission: {setting('mission', 'not set')}\n")
-    if issue["kind"] != "chat":
-        return (head + f"Woken by: {run['trigger']}\n{run['reason']}\n\n"
-                f"Issue #{issue['id']}: {issue['title']}. Start with get_issue({issue['id']}).")
-    project = issue["project_id"] and one("select id, title, status from projects where id=%s", issue["project_id"])
-    where = f" about project #{project['id']} \"{project['title']}\" ({project['status']})" if project else ""
-    return (head + f"This is chat thread #{issue['id']}{where} with the board, the human who owns the company. "
-            "You remember the conversation so far. New in the thread:\n\n"
-            f"{run['reason']}\n\n"
-            "Reply to the board in Markdown; your final message is posted to the thread. Keep it short and concrete. "
-            "When the board asks for work, act with your tools instead of only describing it: "
-            f"create_project(..., thread_id={issue['id']}) to start a new product or idea, "
-            f"create_issue(..., parent_id={issue['id']}) to delegate to a colleague. You are woken in this thread when "
-            "that work finishes or gets blocked, so you can report back. Never call update_issue on this thread.")
+def turn_message(run, task, agent):
+    lines = [f"You are {agent['name']} ({agent['title'] or agent['role']}).",
+             f"Company mission: {setting('mission', 'not set')}", "",
+             f"Your task #{task['id']}: {task['title']}",
+             "Goal: " + (task["goal"] or "not set yet. First set a clear, checkable goal (and a short title) with "
+                         "update_task, based on the brief and the board's messages.")]
+    if task["parent_id"]:
+        parent = one("select id, title, assignee from issues where id=%s", task["parent_id"])
+        lines.append(f"Part of task #{parent['id']} \"{parent['title']}\" owned by {parent['assignee']}.")
+    if task["project_id"]:
+        project = one("select id, title, status from projects where id=%s", task["project_id"])
+        lines.append(f"Project #{project['id']} \"{project['title']}\" ({project['status']}).")
+    children = query("select id, title, assignee, status from issues where parent_id=%s order by id", task["id"])
+    if children:
+        lines.append("Sub-tasks: " + "; ".join(f"#{c['id']} {c['title']} → {c['assignee']}: {c['status']}" for c in children))
+    if task["next_wake_at"]:
+        lines.append(f"Next scheduled check: {task['next_wake_at']:%Y-%m-%d %H:%M} UTC ({task['wake_note'] or ''}).")
+    lines += ["", f"Why you are awake ({run['trigger']}):", run["reason"], "",
+              "Make progress toward the goal now, then end the turn in exactly one of these states: goal achieved → "
+              "complete_task; waiting on others → open sub-tasks; waiting on time or an outside change → schedule_check; "
+              "need a decision or information from the board → ask in your reply (the task then shows Needs you). "
+              "Your final message is posted to the task's timeline: tell the board what you did and what happens next."]
+    return "\n".join(lines)
 
 
 class Timeline:
@@ -361,38 +394,33 @@ def stream_turn(run_id, session, message):
 
 def execute(run_id, key):
     run = one("select * from runs where id=%s", run_id)
-    issue = one("select * from issues where id=%s", run["issue_id"])
+    task = one("select * from issues where id=%s", run["issue_id"])
     agent = one("select * from agents where name=%s", run["agent"])
-    chat = issue["kind"] == "chat"
+    owner = task["assignee"] == run["agent"]
     try:
-        session = session_for(run, issue)
+        session = session_for(run, task)
         query("update runs set session=%s where id=%s", session, run_id)
-        if issue["status"] == "todo" and issue["assignee"] == run["agent"] and not chat:
-            query("update issues set status='in_progress', updated_at=now() where id=%s", issue["id"])
-        if not chat:
-            log(run["agent"], "run started", f"#{issue['id']} ({run['trigger']})", issue["id"], issue["project_id"])
-        texts = stream_turn(run_id, session, turn_message(run, issue, agent)).texts()
-        reply = (texts[-1] if chat else "\n\n".join(texts)) if texts else ""
+        if owner and task["status"] in ("todo", "blocked"):
+            query("update issues set status='in_progress', updated_at=now() where id=%s", task["id"])
+        task = one("select * from issues where id=%s", task["id"])
+        texts = stream_turn(run_id, session, turn_message(run, task, agent)).texts()
+        reply = texts[-1] if texts else ""
         query("update runs set status='done', output=%s, finished_at=now() where id=%s", reply[-8000:], run_id)
-        if chat:
-            add_comment(issue["id"], run["agent"], reply or "(no reply)", wake_assignee=False, run_id=run_id)
-            return
-        log(run["agent"], "run finished", f"#{issue['id']}", issue["id"], issue["project_id"])
-        issue = one("select * from issues where id=%s", issue["id"])
-        if issue["assignee"] == run["agent"] and issue["status"] in ("todo", "in_progress") and not open_children(issue["id"]):
-            # The agent ended its turn without closing or delegating: record its answer and close.
-            set_status(issue["id"], "done", reply[-3000:] or "(no reply)", run["agent"])
+        if reply:
+            add_comment(task["id"], run["agent"], reply, wake_assignee=False, run_id=run_id)
+        task = one("select * from issues where id=%s", task["id"])
+        idle = (owner and task["status"] in ("todo", "in_progress") and not open_children(task["id"])
+                and not task["next_wake_at"] and not one("select 1 from runs where issue_id=%s and status='queued'", task["id"]))
+        if idle:
+            # Nothing completes, delegates or schedules this task: it is waiting for its owner's owner.
+            set_status(task["id"], "blocked", reply[-2000:] or "(no reply)", run["agent"], note=False)
     except Exception as error:
         if retry_later(run, str(error), key):
             return
         query("update runs set status='failed', output=%s, finished_at=now() where id=%s", str(error)[-8000:], run_id)
-        log(run["agent"], "run failed", str(error)[:300], issue["id"], issue["project_id"])
-        if chat:
-            add_comment(issue["id"], "system", f"{run['agent']} could not answer: {str(error)[-1500:]}",
-                        wake_assignee=False, run_id=run_id)
-        else:
-            add_comment(issue["id"], "system", f"Run by {run['agent']} failed: {str(error)[-1500:]}", wake_assignee=False)
-            set_status(issue["id"], "blocked", "", "system")
+        log(run["agent"], "run failed", str(error)[:300], task["id"], task["project_id"])
+        add_comment(task["id"], "system", f"{run['agent']}'s turn failed: {str(error)[-1500:]}", wake_assignee=False, run_id=run_id)
+        set_status(task["id"], "blocked", f"turn failed: {str(error)[-300:]}", "system", note=False)
     finally:
         with busy_guard:
             busy.discard(key)
@@ -424,6 +452,7 @@ def dispatcher():
     while True:
         try:
             heartbeats()
+            scheduled_checks()
             start_queued_projects()
             for run in query("select r.* from runs r join agents a on a.name=r.agent where r.status='queued' "
                              "and a.ready and not a.paused and (r.not_before is null or r.not_before <= now()) order by r.id limit 50"):
@@ -455,14 +484,21 @@ def heartbeats():
         routine_issue(agent, "heartbeat")
 
 
+def scheduled_checks():
+    for task in query("select id, wake_note from issues where next_wake_at <= now() and status = any(%s) "
+                      "and assignee is not null", list(OPEN)):
+        query("update issues set next_wake_at=null where id=%s", task["id"])
+        add_comment(task["id"], "system", f"Scheduled check: {task['wake_note'] or 'continue'}")
+
+
 def routine_issue(agent, trigger):
-    """Heartbeats and Run now create a tracked routine issue, unless the last one is still open."""
+    """Heartbeats and Run now create a routine task, unless the last one is still open."""
     if one("select 1 from issues where assignee=%s and created_by in ('heartbeat', 'run now') and status = any(%s)",
            agent["name"], ["todo", "in_progress"]):
         return None
-    routine = agent["routine"] or ("Check your open issues with list_issues(assignee=<your name>) and continue the "
-                                   "most important one. Close this issue with what you did.")
-    return new_issue(f"{agent['title'] or agent['name']}: routine check", routine, agent["name"], trigger)
+    routine = agent["routine"] or ("Check your open tasks with list_tasks(assignee=<your name>) and move the most "
+                                   "important one forward, then complete this task with what you did.")
+    return new_task(f"{agent['title'] or agent['name']}: routine check", routine, routine, agent["name"], trigger)
 
 
 # --- Projects -------------------------------------------------------------------------------------
@@ -478,29 +514,28 @@ def start_queued_projects():
         agent = f"project-{project['id']}"
         query("update projects set status='active', agent_name=%s, slug=%s, updated_at=now() where id=%s",
               agent, f"{project['id']}-{slugify(project['title'])}", project["id"])
-        log("system", "hired project agent", f"{agent} for {project['title']}", project_id=project["id"])
-        # The thread or issue that asked for the project is its parent, so it hears when the project ends.
-        parent = project["thread_id"] if project["thread_id"] and one("select 1 from issues where id=%s", project["thread_id"]) else None
-        issue = new_issue(f"Build and launch: {project['title']}", project["brief"], agent,
-                          project["created_by"] or "board", parent, project["id"])
-        query("update projects set root_issue_id=%s where id=%s", issue["id"], project["id"])
+        log("system", "hired manager", f"{agent} for {project['title']}", project_id=project["id"])
+        # The task that asked for the project is its parent, so its owner hears when the project ends.
+        parent = project["parent_task_id"]
+        parent = parent if parent and one("select 1 from issues where id=%s", parent) else None
+        task = new_task(project["title"], project["goal"] or "", project["brief"], agent,
+                        project["created_by"] or "board", parent, project["id"])
+        query("update projects set root_issue_id=%s where id=%s", task["id"], project["id"])
 
 
-PROJECT_PROMPT = """You are the project lead for project {id}: "{title}". You own it from idea to launch.
+PROJECT_PROMPT = """You are the manager of project #{id}: "{title}". You own the project and every task
+assigned to you, from plan to launch, and you keep going until each task's goal is met.
 Brief: {brief}
 
-The board may also chat with you about this project: answer with its real status (files, URLs, open
-issues) and carry out requested changes the same way as the steps below.
-
-1. Build a small but genuinely useful MVP as a static web app: index.html plus optional CSS/JS files, no
-   build step, no backend, no external API keys. Save every file with save_file (relative paths) and
-   review the code yourself before shipping.
-2. Get it deployed: find the infra role with list_agents and create a sub-issue for it. End your turn.
-3. When infra reports the URL, test the core flow in the browser. If it is broken, fix the files and ask
-   infra to redeploy.
-4. Get launch materials: create a sub-issue for the marketing role with the deployed URL. End your turn.
-5. When marketing is done, call update_project with a short status note and close your issue with what
-   was built, the URL and the marketing outcome.
+How you work:
+- Plan the work as sub-tasks with clear goals and give each to the right agent with create_task(parent_id=
+  <your task>): specialists by role (tester, infra, marketing, scout, ops) or other managers (role
+  "project") when another project owns that part. Do quick work yourself.
+- For a web product, the default path: build a small, genuinely useful MVP as a static web app (index.html
+  plus optional CSS/JS, no build step, backend or paid APIs) with save_file and review it; infra deploys it;
+  the tester checks the live URL; marketing drafts the launch. Fix and redeploy when tests fail.
+- Keep update_project notes current (status, URLs, what is next). When the goal is met, complete_task with
+  what was delivered, the URLs and the outcome.
 """
 
 
@@ -512,11 +547,11 @@ def desired_agents():
             "metadata": {"name": project["agent_name"], "namespace": "kagent",
                          "labels": {"swarm.montalabs.com/dynamic": "true"},
                          "annotations": {"swarm.montalabs.com/role": "project",
-                                         "swarm.montalabs.com/title": f"Project lead #{project['id']}",
+                                         "swarm.montalabs.com/title": f"Manager · {project['title']}"[:60],
                                          "swarm.montalabs.com/reports-to": "manager",
                                          "swarm.montalabs.com/project-id": str(project["id"])}},
             "spec": {"harnessRef": {"name": "codex-default"}, "template": {"inline": {
-                "description": f"Leads project #{project['id']} {project['title']}",
+                "description": f"Manages project #{project['id']} {project['title']}",
                 "modelConfig": {"name": "default-model-config"},
                 "systemPrompt": PROJECT_PROMPT.format(**project) + "\n" + MANUAL,
                 "tools": [{"mcp": {"server": {"kind": "RemoteMCPServer", "name": "tools-project"}}}],
@@ -525,10 +560,14 @@ def desired_agents():
     return {"apiVersion": "v1", "kind": "List", "items": items}
 
 
-def create_project_row(title, brief, rationale, author, thread_id=None):
-    project = one("insert into projects (title, brief, rationale, created_by, thread_id) values (%s, %s, %s, %s, %s) "
-                  "returning id, status", title, brief, rationale, author, thread_id or None)
-    log(author, "created project", f"#{project['id']} {title}", thread_id or None, project["id"])
+def create_project_row(title, brief, rationale, author, goal="", parent_task_id=None):
+    project = one("insert into projects (title, brief, goal, rationale, created_by, parent_task_id) "
+                  "values (%s, %s, %s, %s, %s, %s) returning id, status", title, brief, goal, rationale, author,
+                  parent_task_id or None)
+    log(author, "created project", f"#{project['id']} {title}", parent_task_id or None, project["id"])
+    if parent_task_id:
+        add_comment(parent_task_id, "system", f"Started project #{project['id']} \"{title}\"; its manager is "
+                    f"project-{project['id']}.", wake_assignee=False)
     return project
 
 
@@ -547,18 +586,19 @@ mcp = FastMCP("swarm-board", stateless_http=True, json_response=True, host="0.0.
 
 @mcp.tool()
 def list_agents(role: str = "") -> list[dict]:
-    """The org chart: every agent's name, role, title, manager, whether it is ready or paused, and open issues."""
+    """The org: every agent's name, role, title, manager, whether it is ready or paused, and open tasks.
+    Role "manager" is the master manager, role "project" are project managers, the rest are specialists."""
     rows = query("select name, role, title, reports_to, description, ready, paused, "
-                 "(select count(*) from issues i where i.assignee=a.name and i.status = any(%s)) as open_issues "
+                 "(select count(*) from issues i where i.assignee=a.name and i.status = any(%s)) as open_tasks "
                  "from agents a order by dynamic, name", list(OPEN))
     return [r for r in rows if not role or r["role"] == role]
 
 
 @mcp.tool()
-def list_issues(assignee: str = "", status: str = "", project_id: int = 0, parent_id: int = 0) -> list[dict]:
-    """List issues (latest 50), optionally filtered by assignee, status, project or parent issue."""
-    sql = ("select id, title, status, assignee, created_by, parent_id, project_id, left(summary, 300) as summary, "
-           "round(extract(epoch from now()-updated_at)/60)::int as minutes_since_update from issues where kind <> 'chat'")
+def list_tasks(assignee: str = "", status: str = "", project_id: int = 0, parent_id: int = 0) -> list[dict]:
+    """List tasks (latest 50), optionally filtered by assignee, status, project or parent task."""
+    sql = ("select id, title, goal, status, assignee, created_by, parent_id, project_id, left(summary, 300) as summary, "
+           "round(extract(epoch from now()-updated_at)/60)::int as minutes_since_update from issues where true")
     args = []
     for column, value in (("assignee", assignee), ("status", status), ("project_id", project_id), ("parent_id", parent_id)):
         if value:
@@ -568,71 +608,96 @@ def list_issues(assignee: str = "", status: str = "", project_id: int = 0, paren
 
 
 @mcp.tool()
-def get_issue(issue_id: int) -> dict:
-    """Read an issue with its comments and sub-issues."""
-    issue = one("select id, title, description, status, assignee, created_by, parent_id, project_id, summary "
-                "from issues where id=%s", issue_id)
-    if not issue:
-        return {"error": f"issue {issue_id} not found"}
-    issue["comments"] = query("select author, body, to_char(created_at, 'MM-DD HH24:MI') as at from comments "
-                              "where issue_id=%s order by id", issue_id)
-    issue["sub_issues"] = query("select id, title, assignee, status, left(summary, 500) as summary from issues "
-                                "where parent_id=%s order by id", issue_id)
-    return issue
+def get_task(task_id: int) -> dict:
+    """Read a task: goal, brief, status, its latest timeline entries and its sub-tasks."""
+    task = one("select id, title, goal, description as brief, status, assignee, created_by, parent_id, project_id, summary, "
+               "next_wake_at, wake_note from issues where id=%s", task_id)
+    if not task:
+        return {"error": f"task {task_id} not found"}
+    task["timeline"] = list(reversed(query("select author, left(body, 3000) as body, to_char(created_at, 'MM-DD HH24:MI') as at "
+                                           "from comments where issue_id=%s order by id desc limit 30", task_id)))
+    task["sub_tasks"] = query("select id, title, assignee, status, left(summary, 500) as summary from issues "
+                              "where parent_id=%s order by id", task_id)
+    return task
 
 
 @mcp.tool()
-def create_issue(title: str, description: str, author: str, assignee: str = "", role: str = "",
-                 parent_id: int = 0, project_id: int = 0) -> dict:
-    """Create an issue for an agent (by name, or by role). Set parent_id to your own issue to delegate:
-    you are woken when it changes status. The assignee is woken immediately."""
+def create_task(title: str, goal: str, author: str, assignee: str = "", role: str = "", parent_id: int = 0,
+                description: str = "") -> dict:
+    """Give a task to an agent (by name, or any agent with a role). The goal says what done looks like.
+    Set parent_id to your own task to delegate: you are woken when it is done or blocked. The assignee
+    is woken immediately and works on it until it completes it."""
     target = resolve_agent(assignee, role)
     if (assignee or role) and not target:
         roles = sorted({r["role"] for r in query("select role from agents")})
         return {"error": f"no agent {assignee or role!r}; roles: {', '.join(roles)}"}
     if parent_id:
-        parent = one("select created_by from issues where id=%s", parent_id)
+        parent = one("select created_by, assignee from issues where id=%s", parent_id)
         if parent and target and parent["created_by"] == target["name"]:
-            return {"error": "do not delegate an issue back to the agent that assigned it to you"}
-    issue = new_issue(title, description, target and target["name"], author, parent_id or None, project_id or None)
-    return {"id": issue["id"], "assignee": issue["assignee"], "status": issue["status"]}
+            return {"error": "do not delegate a task back to the agent that gave it to you"}
+    task = new_task(title, goal, description, target and target["name"], author, parent_id or None)
+    return {"id": task["id"], "assignee": task["assignee"], "status": task["status"]}
 
 
 @mcp.tool()
-def comment(issue_id: int, body: str, author: str) -> str:
-    """Comment on an issue. The assignee is woken if it is someone else."""
-    return f"commented on #{issue_id}" if add_comment(issue_id, author, body) else f"issue {issue_id} not found"
+def comment(task_id: int, body: str, author: str) -> str:
+    """Add a progress note, question or evidence to a task's timeline. Its owner is woken if that is someone else."""
+    return f"commented on #{task_id}" if add_comment(task_id, author, body) else f"task {task_id} not found"
 
 
 @mcp.tool()
-def update_issue(issue_id: int, status: str, summary: str, author: str) -> str:
-    """Set an issue's status: in_progress, blocked, done or cancelled, with a summary (evidence, URLs).
-    The parent issue's assignee is told when it becomes done, blocked or cancelled."""
-    if status not in ("in_progress", "blocked", "done", "cancelled"):
-        return "status must be in_progress, blocked, done or cancelled"
-    if one("select 1 from issues where id=%s and kind='chat'", issue_id):
-        return f"#{issue_id} is a chat thread; it stays open. Just reply."
-    set_status(issue_id, status, summary, author)
-    return f"issue {issue_id} → {status}"
+def update_task(task_id: int, author: str, status: str = "", summary: str = "", title: str = "", goal: str = "") -> str:
+    """Change a task's title or goal, or its status (in_progress, blocked, cancelled, done) with a summary.
+    The parent task's owner is told when it becomes done, blocked or cancelled."""
+    if not one("select 1 from issues where id=%s", task_id):
+        return f"task {task_id} not found"
+    if title or goal:
+        query("update issues set title=coalesce(nullif(%s, ''), title), goal=coalesce(nullif(%s, ''), goal), "
+              "updated_at=now() where id=%s", title.strip()[:200], goal.strip(), task_id)
+        if goal:
+            add_comment(task_id, "system", f"Goal set by {author}: {goal.strip()}", wake_assignee=False)
+    if status:
+        if status not in ("in_progress", "blocked", "done", "cancelled"):
+            return "status must be in_progress, blocked, done or cancelled"
+        set_status(task_id, status, summary, author)
+    return f"task {task_id} updated"
+
+
+@mcp.tool()
+def complete_task(task_id: int, result: str, author: str) -> str:
+    """Mark your task done because its goal is met. The result says what was delivered, with evidence and URLs."""
+    set_status(task_id, "done", result, author)
+    return f"task {task_id} done"
+
+
+@mcp.tool()
+def schedule_check(task_id: int, minutes: int, note: str, author: str) -> str:
+    """Wake yourself on this task after some minutes (1 to 10080), for work that waits on time or an outside change
+    (a deploy, a campaign, a site to watch). The note is what to check then."""
+    minutes = max(1, min(int(minutes), 10080))
+    query("update issues set next_wake_at=now() + make_interval(mins => %s), wake_note=%s, "
+          "status=case when status='blocked' then 'in_progress' else status end where id=%s", minutes, note[:500], task_id)
+    add_comment(task_id, "system", f"{author} scheduled a check in {minutes} min: {note[:500]}", wake_assignee=False)
+    return f"check scheduled in {minutes} minutes"
 
 
 @mcp.tool()
 def list_projects(status: str = "") -> list[dict]:
-    """List projects (or one status: queued, active, done, cancelled, stopped) to avoid duplicate ideas."""
-    sql = "select id, title, status, agent_name, left(brief, 300) as brief, deploy_url from projects"
+    """List projects and their managers (or one status: queued, active, done, cancelled, stopped)."""
+    sql = "select id, title, status, agent_name as manager, left(brief, 300) as brief, deploy_url from projects"
     return query(sql + " where status=%s order by id desc", status) if status else query(sql + " order by id desc limit 50")
 
 
 @mcp.tool()
-def create_project(title: str, brief: str, author: str, rationale: str = "", thread_id: int = 0) -> dict:
-    """Start a new project. A project lead agent is hired for it (its sandbox is ready in a few minutes) and
-    builds, deploys, tests and launches it; it waits in a queue while the maximum number of projects is active.
-    The brief says who it is for, the problem and the MVP scope. Set thread_id to your chat thread or issue to
-    be woken there when the project is done or blocked."""
-    project = create_project_row(title, brief, rationale, author, thread_id)
+def create_project(title: str, brief: str, goal: str, author: str, parent_task_id: int = 0, rationale: str = "") -> dict:
+    """Start a project for a large goal: a manager agent is hired for it (ready in a few minutes) and owns the goal,
+    delegating parts to specialists and other managers. It waits in a queue while the maximum number of projects is
+    active. The brief says who it is for, the problem and the scope. Set parent_task_id to your task to be woken
+    when the project's goal is met or blocked."""
+    project = create_project_row(title, brief, rationale, author, goal, parent_task_id)
     limit = int(setting("max_active_projects", os.environ.get("MAX_ACTIVE_PROJECTS", "2")))
     active = one("select count(*) as n from projects where status='active'")["n"]
-    return {**project, "lead": f"project-{project['id']}",
+    return {**project, "manager": f"project-{project['id']}",
             "note": "starts within seconds" if active < limit else f"queued: {active}/{limit} projects are active"}
 
 
@@ -781,105 +846,106 @@ async def body(request):
         return dict(await request.form())
 
 
-# --- HTTP: chat threads ---------------------------------------------------------------------------
+# --- HTTP: tasks --------------------------------------------------------------------------------
 
-THREAD_COLUMNS = ("i.id, i.title, i.assignee, i.project_id, i.status, i.created_by, i.updated_at as updated, "
-                  "exists (select 1 from runs r where r.issue_id=i.id and r.status in ('queued', 'running')) as working, "
-                  "(select left(c.body, 160) from comments c where c.issue_id=i.id order by c.id desc limit 1) as last")
+TASK_COLUMNS = ("i.id, i.title, i.goal, i.assignee, i.project_id, i.parent_id, i.status, i.created_by, "
+                "i.created_at, i.updated_at as updated, i.next_wake_at, i.wake_note, i.summary, "
+                "exists (select 1 from runs r where r.issue_id=i.id and r.status='running') as working, "
+                "exists (select 1 from runs r where r.issue_id=i.id and r.status='queued') as queued, "
+                "(select count(*) from issues c where c.parent_id=i.id and c.status = any(%s)) as open_children")
 
 
-@mcp.custom_route("/api/threads", methods=["GET", "POST"])
-async def api_threads(request: Request):
+@mcp.custom_route("/api/tasks", methods=["GET", "POST"])
+async def api_tasks(request: Request):
     if request.method == "POST":
         data = await body(request)
         message = (data.get("message") or "").strip()
         agent = one("select name from agents where name=%s", data.get("agent") or "") or resolve_agent(role="manager")
         if not message or not agent:
             return ok({"error": "message and an existing agent are required"}, 400)
-        thread = new_thread(agent["name"], message, int(data["project_id"]) if data.get("project_id") else None)
-        return ok({"id": thread["id"]}, 201)
-    archived = request.query_params.get("archived") == "1"
-    threads = query(f"select {THREAD_COLUMNS} from issues i where i.kind='chat' and (i.status='cancelled') = %s "
-                    "order by i.updated_at desc limit 300", archived)
-    projects = query("select p.id, p.title, p.status, p.agent_name, p.deploy_url, p.thread_id, p.updated_at as updated, "
-                     "(select status from issues where id=p.root_issue_id) as root_status, "
+        task = board_task(agent["name"], message, int(data["parent_id"]) if data.get("parent_id") else None)
+        return ok({"id": task["id"]}, 201)
+    tasks = query(f"select {TASK_COLUMNS} from issues i where i.status <> 'cancelled' or i.updated_at > now() - interval '2 days' "
+                  "order by i.updated_at desc limit 600", list(OPEN))
+    projects = query("select p.id, p.title, p.status, p.agent_name, p.deploy_url, p.root_issue_id, p.updated_at as updated, "
                      "exists (select 1 from runs r join issues i on i.id=r.issue_id where i.project_id=p.id "
-                     "and r.status in ('queued', 'running')) as working from projects p order by p.id desc")
+                     "and r.status='running') as working from projects p order by p.id desc")
     agents = query("select a.name, a.role, a.title, a.description, a.ready, a.paused, a.dynamic, a.reports_to, "
                    "exists (select 1 from runs r where r.agent=a.name and r.status='running') as working "
                    "from agents a order by a.dynamic, a.name")
-    return ok({"threads": threads, "projects": projects, "agents": agents, "mission": setting("mission", ""),
+    return ok({"tasks": tasks, "projects": projects, "agents": agents, "mission": setting("mission", ""),
                "ui_url": f"https://{UI_HOST}", "hosts": json.loads(os.environ.get("HOSTS", "{}")),
                "max_active_projects": int(setting("max_active_projects", os.environ.get("MAX_ACTIVE_PROJECTS", "2")))})
 
 
-@mcp.custom_route("/api/threads/{thread_id:int}", methods=["GET"])
-async def api_thread(request: Request):
-    thread_id = request.path_params["thread_id"]
-    thread = one(f"select {THREAD_COLUMNS}, i.kind, i.session from issues i where i.id=%s and i.kind='chat'", thread_id)
-    if not thread:
+@mcp.custom_route("/api/tasks/{task_id:int}", methods=["GET"])
+async def api_task(request: Request):
+    task_id = request.path_params["task_id"]
+    task = one(f"select {TASK_COLUMNS}, i.description, i.session from issues i where i.id=%s", list(OPEN), task_id)
+    if not task:
         return ok({"error": "not found"}, 404)
-    thread["agent"] = one("select name, role, title, description, ready, paused from agents where name=%s", thread["assignee"])
-    thread["project"] = thread["project_id"] and one(
-        "select id, title, status, agent_name, deploy_url, session from projects where id=%s", thread["project_id"])
-    thread["messages"] = query("select id, author, body, run_id, created_at as at from comments where issue_id=%s order by id", thread_id)
-    thread["runs"] = query("select id, agent, trigger, status, session, attempts, created_at, started_at, "
-                           "round(extract(epoch from coalesce(finished_at, now())-started_at))::int as seconds, "
-                           "case when status in ('failed', 'interrupted') or attempts > 0 then left(output, 1500) end as error "
-                           "from runs where issue_id=%s order by id", thread_id)
+    task["agent"] = one("select name, role, title, description, ready, paused, dynamic from agents where name=%s", task["assignee"])
+    task["project"] = task["project_id"] and one(
+        "select id, title, status, agent_name, deploy_url, session from projects where id=%s", task["project_id"])
+    chain, parent_id = [], task["parent_id"]
+    while parent_id and len(chain) < 10:
+        parent = one("select id, title, assignee, status, parent_id from issues where id=%s", parent_id)
+        if not parent:
+            break
+        chain.insert(0, parent)
+        parent_id = parent["parent_id"]
+    task["ancestors"] = chain
+    task["messages"] = query("select id, author, body, run_id, created_at as at from comments where issue_id=%s order by id", task_id)
+    task["runs"] = query("select id, agent, trigger, status, session, attempts, created_at, started_at, "
+                         "round(extract(epoch from coalesce(finished_at, now())-started_at))::int as seconds, "
+                         "case when status in ('failed', 'interrupted') or attempts > 0 then left(output, 1500) end as error "
+                         "from runs where issue_id=%s order by id", task_id)
     events = query("select e.run_id, e.kind, e.ref, e.name, e.body from run_events e join runs r on r.id=e.run_id "
-                   "where r.issue_id=%s order by e.id", thread_id)
-    for run in thread["runs"]:
+                   "where r.issue_id=%s order by e.id", task_id)
+    for run in task["runs"]:
         run["events"] = [e for e in events if e["run_id"] == run["id"]]
-    thread["work"] = query("select id, title, assignee, status, left(summary, 600) as summary, updated_at as updated, "
-                           "(select count(*) from issues s where s.parent_id=issues.id) as sub_issues "
-                           "from issues where parent_id=%s order by id", thread_id)
-    thread["projects"] = query("select id, title, status, agent_name, deploy_url from projects where thread_id=%s order by id", thread_id)
-    return ok(thread)
+    task["children"] = query(f"select {TASK_COLUMNS} from issues i where i.parent_id=%s order by i.id", list(OPEN), task_id)
+    task["projects"] = query("select id, title, status, agent_name, deploy_url from projects where parent_task_id=%s order by id", task_id)
+    return ok(task)
 
 
-@mcp.custom_route("/api/threads/{thread_id:int}/{action}", methods=["POST"])
-async def api_thread_action(request: Request):
-    thread_id, action = request.path_params["thread_id"], request.path_params["action"]
-    thread = one("select * from issues where id=%s and kind='chat'", thread_id)
-    if not thread:
+@mcp.custom_route("/api/tasks/{task_id:int}/{action}", methods=["POST"])
+async def api_task_action(request: Request):
+    task_id, action = request.path_params["task_id"], request.path_params["action"]
+    task = one("select * from issues where id=%s", task_id)
+    if not task:
         return ok({"error": "not found"}, 404)
     data = await body(request)
     if action == "messages":
         text = (data.get("body") or "").strip()
         if not text:
             return ok({"error": "body is required"}, 400)
-        if thread["status"] == "cancelled":
-            query("update issues set status='todo', closed_at=null where id=%s", thread_id)
-        add_comment(thread_id, "board", text)
-    elif action == "archive":
-        set_status(thread_id, "cancelled", "", "board")
+        add_comment(task_id, "board", text)
+    elif action == "events":
+        # External events (CI, monitors, other systems) wake the owner like any other event.
+        text = (data.get("text") or "").strip()
+        if not text:
+            return ok({"error": "text is required"}, 400)
+        add_comment(task_id, "system", f"Event from {data.get('source') or 'outside'}: {text[:8000]}")
+    elif action == "status":
+        status = data.get("status", "")
+        if status not in ("in_progress", "done", "cancelled"):
+            return ok({"error": "status must be in_progress, done or cancelled"}, 400)
+        set_status(task_id, status, data.get("summary", "") or ("Reopened by the board." if status == "in_progress" else
+                                                                f"Marked {status} by the board."), "board")
+        if status == "in_progress" and task["assignee"]:
+            wake(task["assignee"], task_id, "reopened", "The board reopened this task.")
+    elif action == "goal":
+        query("update issues set goal=%s, updated_at=now() where id=%s", (data.get("goal") or "").strip(), task_id)
+        add_comment(task_id, "board", f"Goal changed to: {(data.get('goal') or '').strip()}")
     elif action == "rename":
-        query("update issues set title=%s where id=%s", (data.get("title") or thread["title"]).strip()[:200], thread_id)
-    elif action == "stop":
-        query("delete from runs where issue_id=%s and status='queued'", thread_id)
+        query("update issues set title=%s where id=%s", (data.get("title") or task["title"]).strip()[:200], task_id)
+    elif action == "wake":
+        if task["assignee"]:
+            wake(task["assignee"], task_id, "run now", "The board asked you to continue this task now.")
     else:
         return ok({"error": "unknown action"}, 400)
     return ok()
-
-
-@mcp.custom_route("/api/overview", methods=["GET"])
-async def api_overview(_: Request):
-    counts = one("select (select count(*) from agents where ready and not paused) as agents_ready, "
-                 "(select count(*) from agents) as agents, "
-                 "(select count(*) from issues where status='in_progress') as in_progress, "
-                 "(select count(*) from issues where status='blocked') as blocked, "
-                 "(select count(*) from issues where status='todo') as todo, "
-                 "(select count(*) from runs where status='running') as running, "
-                 "(select count(*) from runs where status='queued') as queued, "
-                 "(select count(*) from runs where started_at >= date_trunc('day', now())) as runs_today, "
-                 "(select count(*) from projects where status='active') as projects_active")
-    by_status = query("select status, count(*) as n from issues group by status")
-    return ok({"counts": counts, "issues_by_status": {r["status"]: r["n"] for r in by_status},
-               "mission": setting("mission", ""), "max_active_projects": int(setting("max_active_projects", os.environ.get("MAX_ACTIVE_PROJECTS", "2"))),
-               "ui_url": f"https://{UI_HOST}", "hosts": json.loads(os.environ.get("HOSTS", "{}")), "activity": query(
-                   "select id, to_char(at, 'MM-DD HH24:MI:SS') as at, actor, action, detail, issue_id, project_id "
-                   "from activity order by id desc limit 30")})
 
 
 @mcp.custom_route("/api/agents", methods=["GET"])
@@ -898,8 +964,8 @@ async def api_agent_action(request: Request):
     if not agent:
         return ok({"error": "no such agent"}, 404)
     if action == "run":
-        issue = routine_issue(agent, "run now")
-        return ok({"issue_id": issue and issue["id"], "note": None if issue else "a routine issue is already open"})
+        task = routine_issue(agent, "run now")
+        return ok({"task_id": task and task["id"], "note": None if task else "a routine task is already open"})
     if action in ("pause", "resume"):
         query("update agents set paused=%s where name=%s", action == "pause", name)
         log("board", f"{action}d agent", name)
@@ -914,89 +980,14 @@ async def api_agent_action(request: Request):
     return ok({"error": "unknown action"}, 400)
 
 
-@mcp.custom_route("/api/issues", methods=["GET", "POST"])
-async def api_issues(request: Request):
-    if request.method == "POST":
-        data = await body(request)
-        if not (data.get("title") or "").strip():
-            return ok({"error": "title is required"}, 400)
-        target = resolve_agent(data.get("assignee", ""), data.get("role", ""))
-        issue = new_issue(data["title"].strip(), data.get("description", ""), target and target["name"], "board",
-                          int(data["parent_id"]) if data.get("parent_id") else None)
-        return ok({"id": issue["id"]}, 201)
-    p = request.query_params
-    sql = ("select id, title, status, assignee, created_by, parent_id, project_id, left(summary, 300) as summary, "
-           "to_char(updated_at, 'MM-DD HH24:MI') as updated, "
-           "(select count(*) from comments c where c.issue_id=issues.id) as comments, "
-           "(select count(*) from issues s where s.parent_id=issues.id) as sub_issues from issues where kind <> 'chat'")
-    args = []
-    for column in ("status", "assignee", "project_id"):
-        if p.get(column):
-            sql += f" and {column}=%s"
-            args.append(p[column])
-    if p.get("open"):
-        sql += " and status = any(%s)"
-        args.append(list(OPEN))
-    return ok(query(sql + " order by id desc limit 200", *args))
-
-
-@mcp.custom_route("/api/issues/{issue_id:int}", methods=["GET"])
-async def api_issue(request: Request):
-    issue_id = request.path_params["issue_id"]
-    issue = one("select *, to_char(created_at, 'MM-DD HH24:MI') as created, to_char(updated_at, 'MM-DD HH24:MI') as updated "
-                "from issues where id=%s", issue_id)
-    if not issue:
-        return ok({"error": "not found"}, 404)
-    issue["comments"] = query("select id, author, body, to_char(created_at, 'MM-DD HH24:MI:SS') as at from comments "
-                              "where issue_id=%s order by id", issue_id)
-    issue["sub_issues"] = query("select id, title, status, assignee from issues where parent_id=%s order by id", issue_id)
-    issue["parent"] = one("select id, title, status, assignee, kind from issues where id=%s", issue["parent_id"]) if issue["parent_id"] else None
-    issue["runs"] = query("select id, agent, trigger, status, session, to_char(started_at, 'MM-DD HH24:MI:SS') as started, "
-                          "round(extract(epoch from coalesce(finished_at, now())-started_at))::int as seconds "
-                          "from runs where issue_id=%s order by id desc", issue_id)
-    return ok(issue)
-
-
-@mcp.custom_route("/api/issues/{issue_id:int}/{action}", methods=["POST"])
-async def api_issue_action(request: Request):
-    issue_id, action = request.path_params["issue_id"], request.path_params["action"]
-    data = await body(request)
-    if action == "comment":
-        if not (data.get("body") or "").strip():
-            return ok({"error": "body is required"}, 400)
-        add_comment(issue_id, "board", data["body"].strip())
-    elif action == "status":
-        status = data.get("status", "")
-        if status not in ("todo", "in_progress", "blocked", "done", "cancelled"):
-            return ok({"error": "unknown status"}, 400)
-        set_status(issue_id, status, data.get("summary", ""), "board")
-        issue = one("select assignee from issues where id=%s", issue_id)
-        if status in ("todo", "in_progress") and issue and issue["assignee"]:
-            wake(issue["assignee"], issue_id, "reopened", "The board reopened this issue.")
-    elif action == "assign":
-        target = resolve_agent(data.get("assignee", ""), data.get("role", ""))
-        if not target:
-            return ok({"error": "no such agent"}, 400)
-        query("update issues set assignee=%s, session=null, status='todo', closed_at=null, updated_at=now() where id=%s",
-              target["name"], issue_id)
-        log("board", "reassigned issue", f"#{issue_id} → {target['name']}", issue_id)
-        wake(target["name"], issue_id, "assigned", f"The board assigned you issue #{issue_id}.")
-    elif action == "wake":
-        issue = one("select assignee from issues where id=%s", issue_id)
-        if issue and issue["assignee"]:
-            wake(issue["assignee"], issue_id, "run now", "The board asked you to continue this issue.")
-    else:
-        return ok({"error": "unknown action"}, 400)
-    return ok()
-
-
 @mcp.custom_route("/api/projects", methods=["GET", "POST"])
 async def api_projects(request: Request):
     if request.method == "POST":
         data = await body(request)
         if not (data.get("title") and data.get("brief")):
             return ok({"error": "title and brief are required"}, 400)
-        return ok(create_project_row(data["title"], data["brief"], data.get("rationale", "Started by the board."), "board"), 201)
+        return ok(create_project_row(data["title"], data["brief"], data.get("rationale", "Started by the board."), "board",
+                                     data.get("goal", "")), 201)
     return ok(query("select id, title, status, agent_name, deploy_url, root_issue_id, created_by, left(notes, 400) as notes, "
                     "to_char(created_at, 'MM-DD HH24:MI') as created from projects order by id desc"))
 
@@ -1004,16 +995,13 @@ async def api_projects(request: Request):
 @mcp.custom_route("/api/projects/{project_id:int}", methods=["GET"])
 async def api_project(request: Request):
     project_id = request.path_params["project_id"]
-    project = one("select id, title, brief, rationale, status, agent_name, session, slug, deploy_url, repo_url, notes, "
-                  "root_issue_id, created_by, thread_id from projects where id=%s", project_id)
+    project = one("select id, title, brief, goal, rationale, status, agent_name, session, slug, deploy_url, repo_url, notes, "
+                  "root_issue_id, created_by, parent_task_id from projects where id=%s", project_id)
     if not project:
         return ok({"error": "not found"}, 404)
     project["files"] = query("select path, length(content) as bytes, to_char(updated_at, 'MM-DD HH24:MI') as updated "
                              "from project_files where project_id=%s order by path", project_id)
-    project["issues"] = query("select id, title, status, assignee, parent_id from issues where project_id=%s and kind <> 'chat' "
-                              "order by id", project_id)
-    project["threads"] = query(f"select {THREAD_COLUMNS} from issues i where i.project_id=%s and i.kind='chat' "
-                               "order by i.updated_at desc", project_id)
+    project["tasks"] = query(f"select {TASK_COLUMNS} from issues i where i.project_id=%s order by i.id", list(OPEN), project_id)
     project["runs"] = query("select r.id, r.agent, r.status, r.trigger, r.issue_id, i.title as issue_title, r.started_at, "
                             "round(extract(epoch from coalesce(r.finished_at, now())-r.started_at))::int as seconds "
                             "from runs r join issues i on i.id=r.issue_id where i.project_id=%s order by r.id desc limit 30", project_id)
@@ -1108,8 +1096,8 @@ async def webhook(request: Request):
     target = resolve_agent(role="manager")
     if not target:
         return ok({"error": "no manager agent"}, 503)
-    thread = new_thread(target["name"], goal)
-    return ok({"thread_id": thread["id"], "status": "accepted"}, 202)
+    task = board_task(target["name"], goal)
+    return ok({"task_id": task["id"], "status": "accepted"}, 202)
 
 
 @mcp.custom_route("/healthz", methods=["GET"])
@@ -1146,6 +1134,10 @@ if __name__ == "__main__":
         if statement.strip():
             query(statement)
     query("update projects set root_issue_id=null where root_issue_id is not null and root_issue_id not in (select id from issues)")
+    # From the chat-thread version: projects pointed at their thread, and chats were never closed.
+    query("update projects set parent_task_id=thread_id where parent_task_id is null and thread_id is not null")
+    query("update issues set kind='task', status='done', closed_at=coalesce(closed_at, now()) where kind='chat' and status <> 'cancelled'")
+    query("update issues set kind='task' where kind='chat'")
     # Turns run in threads of this process. After a restart, resume interrupted work in the same sessions.
     for run in query("update runs set status='interrupted', finished_at=now() where status='running' returning *"):
         wake(run["agent"], run["issue_id"], "resume", "Your previous run was interrupted by a restart. Continue where you left off.")

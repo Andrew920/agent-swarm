@@ -195,6 +195,25 @@ dialog::backdrop { background: rgba(0,0,0,.4); }
   .grid2 { grid-template-columns: 1fr; } .suggest { grid-template-columns: 1fr; }
   table { display: block; overflow-x: auto; }
 }
+
+/* Tasks */
+.item .st { flex: none; width: 14px; display: grid; place-items: center; }
+.ico { width: 14px; height: 14px; border-radius: 50%; display: grid; place-items: center; font-size: 9px; font-weight: 700; color: #fff; flex: none; }
+.ico.done { background: var(--ok); } .ico.blocked { background: var(--warn); } .ico.cancelled { background: var(--faint); }
+.ico.wait { border: 2px solid var(--accent); background: transparent; } .ico.check { border: 2px dashed var(--accent); background: transparent; }
+.ico.todo { border: 2px solid var(--faint); background: transparent; } .ico.idle { background: var(--accent); }
+.count { font-size: 11px; font-weight: 600; background: var(--warn); color: #fff; border-radius: 99px; padding: 0 6px; margin-left: 6px; }
+.state { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.state.blocked { color: var(--warn); font-weight: 600; } .state.done { color: var(--ok); }
+.goal { border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; margin: 0 0 22px; background: var(--side); }
+.goal .crumbs { font-size: 12px; color: var(--faint); margin-bottom: 6px; } .goal .crumbs a { color: var(--muted); }
+.goal h1 { font-size: 18px; margin: 0 0 8px; font-weight: 600; line-height: 1.3; }
+.goal .gl { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--faint); margin: 10px 0 2px; }
+.goal .gt { white-space: pre-wrap; } .goal .gt.unset { color: var(--faint); font-style: italic; }
+.goal .meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.needs { border-color: color-mix(in srgb, var(--warn) 50%, var(--line)); background: color-mix(in srgb, var(--warn) 8%, var(--bg)); }
+.tree-children { margin-left: 14px; border-left: 1px solid var(--line); }
+.linkish { background: none; border: 0; color: var(--accent); cursor: pointer; padding: 0; font: inherit; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -202,26 +221,17 @@ dialog::backdrop { background: rgba(0,0,0,.4); }
   <aside class="side" id="side">
     <div class="side-head"><div class="logo">S</div><b>Swarm</b>
       <button class="icon-btn" title="Toggle theme" onclick="toggleTheme()">◐</button></div>
-    <a class="newbtn" href="#/" onclick="closeSide()">✎ New thread <kbd>⌘K</kbd></a>
+    <a class="newbtn" href="#/" onclick="closeSide()">✎ New task <kbd>⌘K</kbd></a>
     <div class="side-scroll" id="side-list"></div>
     <div class="side-foot" id="side-foot">
-      <a href="#/agents" data-v="agents">Agents</a><a href="#/work" data-v="work">Work</a>
-      <a href="#/runs" data-v="runs">Runs</a><a href="#/tools" data-v="tools">Tools &amp; MCP</a>
-      <a href="#/activity" data-v="activity">Activity</a><a href="#/settings" data-v="settings">Settings</a>
+      <a href="#/agents" data-v="agents">Agents</a><a href="#/runs" data-v="runs">Runs</a>
+      <a href="#/tools" data-v="tools">Tools &amp; MCP</a><a href="#/activity" data-v="activity">Activity</a>
+      <a href="#/settings" data-v="settings">Settings</a>
     </div>
     <div class="side-status" id="side-status"></div>
   </aside>
   <section class="main" id="main"></section>
 </div>
-
-<dialog id="dlg-project"><form onsubmit="return submitProject(event)">
-  <h3 style="margin-top:0">New project</h3>
-  <p class="muted small" style="margin:0">A project lead agent is hired for it. It builds the project, asks infra to deploy it and
-    marketing to launch it. You can also just ask the CEO in a thread.</p>
-  <label>Title</label><input name="title" required>
-  <label>Brief (who it is for, the problem, MVP scope)</label><textarea class="field" name="brief" required></textarea>
-  <div class="row" style="margin-top:14px"><span class="sp"></span><button type="button" class="btn" onclick="this.closest('dialog').close()">Cancel</button><button class="btn primary">Start project</button></div>
-</form></dialog>
 
 <dialog id="dlg-agent"><form onsubmit="return submitAgent(event)">
   <h3 style="margin-top:0">Agent settings: <span id="dlg-agent-name"></span></h3>
@@ -234,20 +244,20 @@ dialog::backdrop { background: rgba(0,0,0,.4); }
 <div class="toast" id="toast"></div>
 
 <script>
-const S = { route: [], side: null, thread: null, threadSig: "", open: new Set(), expanded: new Set(), collapsed: new Set(),
-  newAgent: null, newProject: "", drafts: {}, pending: null };
+const S = { route: [], side: null, task: null, taskSig: "", open: new Set(), expanded: new Set(), collapsed: new Set(),
+  show: new Set(), newAgent: null, drafts: {}, pending: null };
 const $ = (sel, el = document) => el.querySelector(sel);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const md = text => {
-  try { if (window.marked && window.DOMPurify) return DOMPurify.sanitize(marked.parse(String(text || ""), { breaks: true, gfm: true }), { ADD_ATTR: ["target"] }); } catch (e) {}
+  try { if (window.marked && window.DOMPurify) return DOMPurify.sanitize(marked.parse(String(text || ""), { breaks: true, gfm: true })); } catch (e) {}
   return `<div class="pre">${esc(text)}</div>`;
 };
 const COLORS = ["#4f6bed", "#a855f7", "#0d9488", "#ea580c", "#db2777", "#0891b2", "#65a30d", "#7c3aed", "#dc2626"];
 const color = name => COLORS[[...String(name)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % COLORS.length];
-const initials = a => (a?.title || a?.name || "?").replace(/[^A-Za-z0-9 ]/g, "").split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join("").toUpperCase() || "?";
+const initials = a => (a?.title || a?.name || "?").replace(/^Manager · /, "M ").replace(/[^A-Za-z0-9 ]/g, "").split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join("").toUpperCase() || "?";
 const av = (a, cls = "") => `<span class="av ${cls}" style="background:${color(a?.name || a)}">${esc(initials(typeof a === "string" ? { name: a } : a))}</span>`;
 const agentOf = name => (S.side?.agents || []).find(a => a.name === name) || { name, title: name };
-const label = a => a.title ? `${a.title}` : a.name;
+const label = a => a?.title || a?.name || "";
 const ago = t => {
   if (!t) return ""; const s = (Date.now() - new Date(t).getTime()) / 1000;
   if (s < 60) return "now"; if (s < 3600) return `${Math.floor(s / 60)}m`; if (s < 86400) return `${Math.floor(s / 3600)}h`; return `${Math.floor(s / 86400)}d`;
@@ -258,6 +268,22 @@ const statusDot = s => `<span class="dot ${esc(s)}"></span>`;
 const statusText = s => `<span class="status">${statusDot(s)}${esc(String(s || "").replace("_", " "))}</span>`;
 const uiUrl = () => S.side?.ui_url || "";
 const transcript = sess => sess ? `${uiUrl()}/agents/${encodeURIComponent(sess)}/chat` : "";
+const ROUTINE = ["heartbeat", "run now"];
+const isOpen = t => !["done", "cancelled"].includes(t.status);
+
+// A task's state as people read it.
+function taskState(t) {
+  if (t.working) return { key: "working", label: "Working", icon: `<span class="spin"></span>` };
+  if (t.status === "done") return { key: "done", label: "Done", icon: `<span class="ico done">✓</span>` };
+  if (t.status === "cancelled") return { key: "cancelled", label: "Cancelled", icon: `<span class="ico cancelled">×</span>` };
+  if (t.status === "blocked") return { key: "blocked", label: t.parent_id ? "Blocked" : "Needs you", icon: `<span class="ico blocked">!</span>` };
+  if (t.queued) return { key: "queued", label: "Up next", icon: `<span class="spin"></span>` };
+  if (t.open_children > 0) return { key: "wait", label: `Waiting on ${t.open_children} sub-task${t.open_children > 1 ? "s" : ""}`, icon: `<span class="ico wait"></span>` };
+  if (t.next_wake_at) return { key: "check", label: `Next check ${clock(t.next_wake_at)}`, icon: `<span class="ico check"></span>` };
+  if (t.status === "todo") return { key: "todo", label: "Queued", icon: `<span class="ico todo"></span>` };
+  return { key: "idle", label: "In progress", icon: `<span class="ico idle"></span>` };
+}
+const stateHtml = t => { const s = taskState(t); return `<span class="state ${s.key}">${s.icon}${esc(s.label)}</span>`; };
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts, body: opts.body ? JSON.stringify(opts.body) : undefined });
@@ -270,8 +296,7 @@ function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.ad
 async function act(fn, msg) { try { await fn(); if (msg) toast(msg); await refresh(true); } catch (e) { toast("Error: " + e.message); } }
 function toggleTheme() {
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
-  const cur = document.documentElement.dataset.theme || (dark ? "dark" : "light");
-  const next = cur === "dark" ? "light" : "dark";
+  const next = (document.documentElement.dataset.theme || (dark ? "dark" : "light")) === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next; try { localStorage.setItem("theme", next); } catch (e) {}
 }
 try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
@@ -280,54 +305,55 @@ function closeSide() { $("#side").classList.remove("open"); }
 // ---------- Routing
 function route() {
   S.route = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-  S.thread = null; S.threadSig = "";
-  closeSide();
-  renderMain(true);
-  renderSide();
+  S.task = null; S.taskSig = "";
+  closeSide(); renderMain(true); renderSide();
 }
 window.addEventListener("hashchange", route);
 document.addEventListener("keydown", e => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); location.hash = "#/"; } });
 
 // ---------- Sidebar
-async function loadSide() { S.side = await api("/api/threads"); }
+async function loadSide() { S.side = await api("/api/tasks"); }
 function renderSide() {
   if (!S.side) return;
   const [view, id] = S.route;
-  const threads = S.side.threads;
-  const loose = threads.filter(t => !t.project_id);
-  const threadItem = (t, sub) => `<a class="item ${sub ? "sub" : ""} ${view === "t" && id == t.id ? "active" : ""}" href="#/t/${t.id}" title="${esc(t.title)}">
-      ${t.working ? `<span class="spin"></span>` : av(agentOf(t.assignee), "")}
-      <span class="t">${esc(t.title)}</span><span class="r">${t.working ? "" : ago(t.updated)}</span></a>`;
-  const projects = S.side.projects;
-  const projectItem = p => {
-    const open = S.open.has(p.id) || (view === "p" && id == p.id) || threads.some(t => t.project_id === p.id && view === "t" && id == t.id);
-    const pt = threads.filter(t => t.project_id === p.id);
-    return `<div class="item ${view === "p" && id == p.id ? "active" : ""}" onclick="location.hash='#/p/${p.id}'">
-        <span class="chev ${open ? "open" : ""}" onclick="event.stopPropagation();toggleProject(${p.id})">▶</span>
-        ${p.working ? `<span class="spin"></span>` : statusDot(p.status)}
-        <span class="t">${esc(p.title)}</span>
-        <button class="icon-btn" title="New thread in this project" onclick="event.stopPropagation();newIn(${p.id})">+</button></div>
-      ${open ? pt.map(t => threadItem(t, true)).join("") + (pt.length ? "" : `<div class="item sub faint small" onclick="newIn(${p.id})">No threads yet. Start one</div>`) : ""}`;
+  const tasks = S.side.tasks, byId = Object.fromEntries(tasks.map(t => [t.id, t]));
+  const kids = {}; tasks.forEach(t => { if (t.parent_id && byId[t.parent_id]) (kids[t.parent_id] ||= []).push(t); });
+  Object.values(kids).forEach(list => list.sort((a, b) => a.id - b.id));
+  const top = tasks.filter(t => !t.parent_id || !byId[t.parent_id]);
+  // Keep the open task's ancestors expanded.
+  if (view === "t") { let t = byId[id]; while (t && t.parent_id) { S.open.add(t.parent_id); t = byId[t.parent_id]; } }
+  const node = (t, depth) => {
+    const children = kids[t.id] || [], open = S.open.has(t.id);
+    const st = taskState(t);
+    return `<a class="item ${view === "t" && id == t.id ? "active" : ""}" href="#/t/${t.id}" title="${esc(t.title)} · ${esc(st.label)} · ${esc(label(agentOf(t.assignee)))}">
+        ${children.length ? `<span class="chev ${open ? "open" : ""}" onclick="event.preventDefault();event.stopPropagation();toggleOpen(${t.id})">▶</span>` : `<span class="chev"></span>`}
+        <span class="st">${st.icon}</span><span class="t">${esc(t.title)}</span>
+        <span class="r">${depth ? esc(t.assignee || "") : ago(t.updated)}</span></a>
+      ${children.length && open ? `<div class="tree-children">${children.map(c => node(c, depth + 1)).join("")}</div>` : ""}`;
   };
-  const live = projects.filter(p => ["active", "queued"].includes(p.status));
-  const past = projects.filter(p => !["active", "queued"].includes(p.status));
+  const needs = top.filter(t => t.status === "blocked");
+  const active = top.filter(t => isOpen(t) && t.status !== "blocked" && !ROUTINE.includes(t.created_by));
+  const routines = top.filter(t => isOpen(t) && t.status !== "blocked" && ROUTINE.includes(t.created_by));
+  const done = top.filter(t => !isOpen(t) && !ROUTINE.includes(t.created_by)).slice(0, S.show.has("done") ? 40 : 6);
+  const managers = S.side.projects.filter(p => ["active", "queued"].includes(p.status));
+  const section = (title, key, body, extra = "") => `<div class="sec"><span>${title}</span>${extra}</div>${body}`;
   $("#side-list").innerHTML = `
-    <div class="sec"><span>Threads</span><a class="icon-btn" href="#/" title="New thread">+</a></div>
-    ${loose.length ? loose.map(t => threadItem(t)).join("") : `<div class="item faint small">No threads yet</div>`}
-    <div class="sec"><span>Projects</span><button class="icon-btn" title="New project" onclick="openProject()">+</button></div>
-    ${live.map(projectItem).join("") || `<div class="item faint small">None running. Ask the CEO to start one</div>`}
-    ${past.length ? `<div class="sec"><span>Finished</span></div>${past.map(projectItem).join("")}` : ""}
-    <div class="sec"><span>Archive</span></div><a class="item small muted" href="#/archive">Archived threads</a>`;
+    ${needs.length ? section(`Needs you<span class="count">${needs.length}</span>`, "needs", needs.map(t => node(t, 0)).join("")) : ""}
+    ${section("Tasks", "tasks", active.map(t => node(t, 0)).join("") || `<div class="item faint small">Nothing running. Start a task above.</div>`, `<a class="icon-btn" href="#/" title="New task">+</a>`)}
+    ${section("Managers", "managers", managers.map(p => `<a class="item ${view === "p" && id == p.id ? "active" : ""}" href="#/p/${p.id}">
+        ${p.agent_name ? av(agentOf(p.agent_name)) : statusDot(p.status)}<span class="t">${esc(p.title)}</span>
+        <span class="r">${p.working ? `<span class="spin" style="display:inline-block"></span>` : esc(p.status === "queued" ? "queued" : "")}</span></a>`).join("")
+      || `<div class="item faint small">Projects get a manager when the master manager starts them.</div>`)}
+    ${routines.length ? section("Routines", "routines", routines.map(t => node(t, 0)).join("")) : ""}
+    ${section("Done", "done", done.map(t => node(t, 0)).join("") || `<div class="item faint small">Nothing yet.</div>`,
+      top.filter(t => !isOpen(t)).length > 6 ? `<button class="icon-btn small" onclick="toggleShow('done')">${S.show.has("done") ? "less" : "more"}</button>` : "")}`;
   document.querySelectorAll("#side-foot a").forEach(a => a.classList.toggle("active", a.dataset.v === view));
   const agents = S.side.agents, ready = agents.filter(a => a.ready && !a.paused).length, busy = agents.filter(a => a.working).length;
   $("#side-status").textContent = `${ready}/${agents.length} agents ready${busy ? ` · ${busy} working` : ""}`;
 }
-function toggleProject(id) { S.open.has(id) ? S.open.delete(id) : S.open.add(id); renderSide(); }
-function newIn(projectId) {
-  const p = S.side.projects.find(x => x.id === projectId);
-  S.newProject = String(projectId); S.newAgent = p?.agent_name && agentOf(p.agent_name).ready ? p.agent_name : null;
-  location.hash = "#/"; if (S.route.length === 0) renderMain(true);
-}
+function toggleOpen(id) { S.open.has(id) ? S.open.delete(id) : S.open.add(id); renderSide(); }
+function toggleShow(k) { S.show.has(k) ? S.show.delete(k) : S.show.add(k); renderSide(); }
+function newFor(agent) { S.newAgent = agent; if (location.hash === "#/" || location.hash === "") homeView(); else location.hash = "#/"; }
 
 // ---------- Main
 let mainBusy = false;
@@ -336,9 +362,9 @@ async function renderMain(force) {
   try {
     if (!S.side) await loadSide();
     const [view, id] = S.route;
-    if (view === "t" && id) await threadView(id, force);
+    if (view === "t" && id) await taskView(id, force);
     else {
-      const views = { p: projectView, agents: agentsView, work: workView, runs: runsView, tools: toolsView, activity: activityView, settings: settingsView, archive: archiveView };
+      const views = { p: projectView, agents: agentsView, runs: runsView, tools: toolsView, activity: activityView, settings: settingsView };
       if (!views[view]) { if (force) homeView(); }
       else if (force || !["tools", "settings"].includes(view)) {
         const scroller = $("#main .scroll"), top = scroller ? scroller.scrollTop : 0;
@@ -354,29 +380,23 @@ async function renderMain(force) {
 const topbar = (title, extra = "") => `<div class="topbar"><button class="icon-btn menu-btn" onclick="$('#side').classList.add('open')">☰</button>
   <span class="title">${title}</span>${extra}</div>`;
 
-// ---------- Home (new thread)
+// ---------- Home: start a task
 function homeView() {
-  const agents = S.side.agents;
-  const project = S.side.projects.find(p => String(p.id) === S.newProject);
-  const manager = agents.find(a => a.role === "manager");
-  const sel = S.newAgent || (project?.agent_name && agentOf(project.agent_name).ready ? project.agent_name : manager?.name);
+  const agents = S.side.agents, master = agents.find(a => a.role === "manager");
+  const sel = S.newAgent && agents.some(a => a.name === S.newAgent) ? S.newAgent : master?.name;
   S.newAgent = sel;
-  const a = agentOf(sel);
-  const suggestions = project ? [
-    ["Status", "Where is this project at? What's done, what's next?"],
-    ["Change", "Make the landing page headline clearer and redeploy."],
-    ["Test it", "Test the live site end to end and fix anything broken."],
-    ["Launch", "Get marketing to draft a launch campaign for this."],
-  ] : [
-    ["Start a project", "Start a project: a free tool that turns a CSV into a clean shareable chart."],
-    ["Company status", "Give me a quick status of all projects and anything blocked."],
-    ["Check something", "Have the tester check that https://swarm.montalabs.com loads and shows the agent list."],
-    ["Find ideas", "Have the scout look for three small web-tool opportunities and start the best one."],
+  const a = agentOf(sel), isMaster = a.role === "manager";
+  const suggestions = [
+    ["Build something", "Build and launch a free tool that turns a CSV into a clean shareable chart."],
+    ["Keep an eye on it", "Watch https://swarm-sites.montalabs.com every few hours and fix anything that breaks until Friday."],
+    ["Get it checked", "Have the tester verify that https://swarm.montalabs.com loads and shows the agent list."],
+    ["Find opportunities", "Find three small web-tool opportunities, pick the best one and launch it."],
   ];
-  $("#main").innerHTML = `${topbar("New thread")}
+  $("#main").innerHTML = `${topbar("New task")}
   <div class="home">
-    <h1>${project ? esc(project.title) : "What should we work on?"}</h1>
-    <p class="sub">${project ? `A thread in this project, with ${esc(label(a))}.` : `Talk to the CEO to start projects and delegate, or pick any agent.`}</p>
+    <h1>What should get done?</h1>
+    <p class="sub">${isMaster ? "Tell the master manager. It turns this into a task with a clear goal, starts projects and delegates until it's done."
+      : `This task goes straight to ${esc(label(a))}.`}</p>
     ${composerHtml(true)}
     <div class="agents-row">${agents.map(x => `<span class="agent-chip ${x.name === sel ? "sel" : ""}" onclick="S.newAgent='${esc(x.name)}';homeView()" title="${esc(x.description)}">
       ${av(x)}${esc(label(x))}${x.ready ? "" : ` <span class="faint">starting</span>`}</span>`).join("")}</div>
@@ -387,23 +407,15 @@ function homeView() {
 function useSuggestion(btn) { const ta = $("#composer-input"); ta.value = btn.dataset.q; ta.focus(); autosize(ta); updateSend(); }
 
 function composerHtml(isNew) {
-  const t = S.thread;
-  let bar = "";
-  if (isNew) {
-    bar = `<select class="chip-select" id="c-agent" onchange="S.newAgent=this.value;homeView()">${S.side.agents.map(a =>
-        `<option value="${esc(a.name)}" ${a.name === S.newAgent ? "selected" : ""}>${esc(label(a))} · ${esc(a.name)}</option>`).join("")}</select>
-      <select class="chip-select" id="c-project" onchange="S.newProject=this.value;S.newAgent=null;homeView()"><option value="">No project</option>${S.side.projects
-        .filter(p => ["active", "queued"].includes(p.status) || String(p.id) === S.newProject)
-        .map(p => `<option value="${p.id}" ${String(p.id) === S.newProject ? "selected" : ""}>${esc(p.title)}</option>`).join("")}</select>`;
-  } else if (t) {
-    const a = t.agent || { name: t.assignee };
-    bar = `<span class="pill">${av(a)} ${esc(label(a))}</span>${t.project ? `<a class="pill" href="#/p/${t.project.id}">▣ ${esc(t.project.title)}</a>` : ""}`;
-  }
-  const placeholder = isNew ? "Message " + label(agentOf(S.newAgent)) + "…" : `Reply to ${label(t?.agent || agentOf(t?.assignee))}…`;
+  const t = S.task;
+  const a = isNew ? agentOf(S.newAgent) : (t?.agent || agentOf(t?.assignee));
+  const bar = isNew ? `<span class="pill">${av(a)} ${esc(label(a))}</span>`
+    : `<span class="pill">${av(a)} ${esc(label(a))}</span>${t?.project ? `<a class="pill" href="#/p/${t.project.id}">▣ ${esc(t.project.title)}</a>` : ""}`;
+  const placeholder = isNew ? (a.role === "manager" ? "Describe the goal…" : `Describe the task for ${label(a)}…`) : `Message ${label(a)}…`;
   return `<div class="composer-wrap"><div class="composer">
     <textarea id="composer-input" rows="1" placeholder="${esc(placeholder)}"></textarea>
     <div class="bar">${bar}<span class="sp"></span><button class="send" id="send" disabled title="Send (Enter)">↑</button></div></div>
-    <div class="hint">Enter to send · Shift+Enter for a new line</div></div>`;
+    <div class="hint">Enter to send · Shift+Enter for a new line${isNew ? "" : " · messages wake the owner, even on finished tasks"}</div></div>`;
 }
 function autosize(ta) { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 260) + "px"; }
 function updateSend() { const ta = $("#composer-input"), b = $("#send"); if (ta && b) b.disabled = !ta.value.trim(); }
@@ -422,42 +434,59 @@ async function send() {
   try {
     if (S.route[0] === "t") {
       const id = S.route[1];
-      S.pending = { thread: id, body: text };
-      ta.value = ""; S.drafts["t" + id] = ""; autosize(ta);
-      if (S.thread) { renderThread(true); }
-      await post(`/api/threads/${id}/messages`, { body: text });
-      S.pending = null;
-      await threadView(id, false);
+      S.pending = { task: id, body: text }; ta.value = ""; S.drafts["t" + id] = ""; autosize(ta);
+      if (S.task) renderTask(true);
+      await post(`/api/tasks/${id}/messages`, { body: text });
+      S.pending = null; await taskView(id, false); loadSide().then(renderSide);
     } else {
-      const r = await post("/api/threads", { agent: S.newAgent, message: text, project_id: S.newProject || null });
-      S.drafts.new = ""; S.newProject = ""; S.newAgent = null;
-      await loadSide();
-      location.hash = `#/t/${r.id}`;
+      const r = await post("/api/tasks", { agent: S.newAgent, message: text });
+      S.drafts.new = ""; S.newAgent = null; await loadSide(); location.hash = `#/t/${r.id}`;
     }
   } catch (e) { toast("Error: " + e.message); S.pending = null; updateSend(); }
 }
 
-// ---------- Thread
-async function threadView(id, force) {
-  const t = await api(`/api/threads/${id}`);
+// ---------- Task
+async function taskView(id, force) {
+  const t = await api(`/api/tasks/${id}`);
   if (S.route[0] !== "t" || S.route[1] != id) return;
-  const sig = JSON.stringify([t.messages.length, t.messages.at(-1)?.id, t.runs.map(r => [r.id, r.status, r.events.length, r.events.at(-1)?.body.length]), t.work.map(w => w.status + w.summary), t.projects.map(p => p.status + p.deploy_url), t.title, t.agent?.ready]);
-  S.thread = t;
+  const sig = JSON.stringify([t.status, t.goal, t.title, t.working, t.queued, t.next_wake_at, t.messages.length, t.messages.at(-1)?.id,
+    t.runs.map(r => [r.id, r.status, r.events.length, r.events.at(-1)?.body.length]), t.children.map(c => [c.id, c.status, c.working, c.open_children]),
+    t.projects.map(p => p.status + p.deploy_url), t.agent?.ready]);
+  S.task = t;
   if (force || !$("#conv")) {
-    $("#main").innerHTML = `${topbar(esc(t.title), `<span class="sp"></span>
-      ${t.project ? `<a class="pill" href="#/p/${t.project.id}">▣ ${esc(t.project.title)}</a>` : ""}
-      <button class="btn ghost" onclick="renameThread(${t.id})">Rename</button>
-      ${t.status === "cancelled" ? "" : `<button class="btn ghost" onclick="archiveThread(${t.id})">Archive</button>`}`)}
+    $("#main").innerHTML = `${topbar(esc(t.title), `<span id="top-state">${stateHtml(t)}</span><span class="sp"></span>
+      <button class="btn ghost" onclick="act(() => post('/api/tasks/${t.id}/wake'), 'Woken')" title="Wake the owner now">Run now</button>
+      <span id="top-actions"></span>`)}
       <div class="body"><div class="chat-col"><div class="scroll" id="scroller"><div class="conv" id="conv"></div></div>${composerHtml(false)}</div>
       <aside class="rail" id="rail"></aside></div>`;
-    wireComposer();
-    S.threadSig = "";
+    wireComposer(); S.taskSig = "";
   }
-  if (sig !== S.threadSig || force) { S.threadSig = sig; renderThread(force); }
+  if (sig !== S.taskSig || force) { S.taskSig = sig; renderTask(force); }
+}
+function topActions(t) {
+  return isOpen(t)
+    ? `<button class="btn ghost" onclick="finishTask(${t.id}, 'done')">Mark done</button><button class="btn ghost" onclick="finishTask(${t.id}, 'cancelled')">Cancel</button>`
+    : `<button class="btn ghost" onclick="act(() => post('/api/tasks/${t.id}/status', {status:'in_progress'}), 'Reopened')">Reopen</button>`;
+}
+function finishTask(id, status) {
+  if (status === "cancelled" && !confirm("Cancel this task? Its owner stops working on it.")) return;
+  act(() => post(`/api/tasks/${id}/status`, { status }), status === "done" ? "Marked done" : "Cancelled");
+}
+function goalHtml(t) {
+  const a = t.agent || agentOf(t.assignee);
+  const crumbs = t.ancestors.map(p => `<a href="#/t/${p.id}">${esc(p.title)}</a>`).join(" › ");
+  return `<div class="goal ${t.status === "blocked" ? "needs" : ""}">
+    ${crumbs ? `<div class="crumbs">${crumbs} ›</div>` : ""}
+    <h1>${esc(t.title)} <button class="linkish" onclick="renameTask(${t.id})">rename</button></h1>
+    <div class="gl">Goal</div>
+    <div class="gt ${t.goal ? "" : "unset"}">${t.goal ? esc(t.goal) : `${esc(label(a))} sets the goal on its first turn.`} <button class="linkish" onclick="editGoal(${t.id})">edit</button></div>
+    ${t.status === "blocked" ? `<div class="gl" style="color:var(--warn)">${t.parent_id ? "Blocked" : "Needs you"}</div><div class="small">${t.parent_id ? `${esc(t.ancestors.at(-1)?.assignee || "Its parent")} is told and decides.` : "Reply below to unblock it."}</div>` : ""}
+    <div class="meta">${stateHtml(t)}<span class="pill">${av(a)} ${esc(label(a))}</span>
+      ${t.project ? `<a class="pill" href="#/p/${t.project.id}">▣ ${esc(t.project.title)}</a>` : ""}
+      <span class="faint small">from ${esc(t.created_by)} · ${ago(t.created_at)} ago</span></div></div>`;
 }
 function eventsHtml(run, skipLastText) {
-  const evs = run.events;
-  const results = {};
+  const evs = run.events, results = {};
   evs.filter(e => e.kind === "tool_result").forEach(e => results[e.ref.replace(/^function_response:/, "")] = e);
   let lastText = -1; if (skipLastText) evs.forEach((e, i) => { if (e.kind === "text") lastText = i; });
   return evs.map((e, i) => {
@@ -466,18 +495,17 @@ function eventsHtml(run, skipLastText) {
     if (e.kind === "thought") return `<div class="ev thought"><div class="clip">${esc(e.body)}</div></div>`;
     const callId = e.ref.replace(/^function_call:/, ""), res = results[callId], key = `${run.id}:${callId}`;
     let args = {}; try { args = JSON.parse(e.body || "{}") || {}; } catch (x) {}
-    const resText = res ? prettyResult(res.body) : "";
     const isErr = res && /"isError":\s*true/.test(res.body);
     return `<div class="ev tool ${res ? (isErr ? "err" : "okd") : ""}" onclick="toggleEv('${key}')">
       <span class="nm">${esc(toolName(e.name))}</span> <span class="arg">${esc(argSummary(args))}</span>${res ? "" : ` <span class="spin" style="display:inline-block;vertical-align:-2px"></span>`}
-      ${S.expanded.has(key) ? `<pre>${esc(JSON.stringify(args, null, 2))}</pre>${res ? `<pre>${esc(resText)}</pre>` : ""}` : ""}</div>`;
+      ${S.expanded.has(key) ? `<pre>${esc(JSON.stringify(args, null, 2))}</pre>${res ? `<pre>${esc(prettyResult(res.body))}</pre>` : ""}` : ""}</div>`;
   }).join("");
 }
 function toolName(n) { return String(n || "tool").replace(/^mcp__/, "").replace(/^[\w-]+?__/, "").replace(/^tools-[\w-]+[.:/]/, ""); }
 function argSummary(a) {
   if (typeof a !== "object" || !a) return String(a ?? "");
   if (a.command) return Array.isArray(a.command) ? a.command.join(" ") : String(a.command);
-  const keys = ["url", "title", "path", "issue_id", "role", "assignee", "status", "element", "text", "query", "body"];
+  const keys = ["url", "title", "goal", "path", "task_id", "role", "assignee", "status", "minutes", "element", "text", "query", "body"];
   const parts = keys.filter(k => a[k] != null && a[k] !== "").map(k => `${k}: ${String(a[k]).slice(0, 60)}`);
   return (parts.length ? parts : Object.entries(a).slice(0, 2).map(([k, v]) => `${k}: ${JSON.stringify(v).slice(0, 50)}`)).join(" · ");
 }
@@ -488,11 +516,11 @@ function prettyResult(body) {
     return typeof inner === "string" ? inner : JSON.stringify(inner, null, 2);
   } catch (e) { return body; }
 }
-function toggleEv(key) { S.expanded.has(key) ? S.expanded.delete(key) : S.expanded.add(key); renderThread(false, true); }
+function toggleEv(key) { S.expanded.has(key) ? S.expanded.delete(key) : S.expanded.add(key); renderTask(false, true); }
 function toggleLog(id, live) {
   const k = String(id);
   if (live) { S.collapsed.has(k) ? S.collapsed.delete(k) : S.collapsed.add(k); } else { S.expanded.has("log" + k) ? S.expanded.delete("log" + k) : S.expanded.add("log" + k); }
-  renderThread(false, true);
+  renderTask(false, true);
 }
 function logHtml(run, hasReply) {
   const live = ["running", "queued"].includes(run.status);
@@ -504,12 +532,13 @@ function logHtml(run, hasReply) {
     : `<span>${run.status === "done" ? "✓" : "!"}</span><span>${run.status === "done" ? "Worked" : run.status === "interrupted" ? "Interrupted" : "Failed"} for ${dur(run.seconds)}</span>`;
   const body = run.events.length ? eventsHtml(run, hasReply) : (live ? `<div class="ev faint">Starting the sandbox…</div>` : "");
   return `<div class="log"><div class="log-head" onclick="toggleLog(${run.id}, ${live})">${head}${tools ? `<span class="faint">· ${tools} tool call${tools > 1 ? "s" : ""}</span>` : ""}
-      <span class="sp"></span>${run.session ? `<a href="${esc(transcript(run.session))}" target="_blank" onclick="event.stopPropagation()" class="small">transcript ↗</a>` : ""}
+      <span class="faint small">${esc(run.trigger)}</span><span class="sp"></span>${run.session ? `<a href="${esc(transcript(run.session))}" target="_blank" onclick="event.stopPropagation()" class="small">transcript ↗</a>` : ""}
       <span class="chev ${open ? "open" : ""}">▶</span></div>
     ${open && body ? `<div class="log-body">${body}${run.error && run.attempts && live ? `<div class="ev err small">${esc(run.error)}</div>` : ""}</div>` : ""}</div>`;
 }
-function renderThread(force, keepScroll) {
-  const t = S.thread; if (!t) return;
+function linkify(text) { return String(text).replace(/(^|[\s(])#(\d+)\b/g, (m, s, id) => `${s}[#${id}](#/t/${id})`); }
+function renderTask(force, keepScroll) {
+  const t = S.task; if (!t) return;
   const sc = $("#scroller"); const nearBottom = !sc || sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
   const runs = Object.fromEntries(t.runs.map(r => [r.id, r]));
   const used = new Set(t.messages.filter(m => m.run_id).map(m => m.run_id));
@@ -517,75 +546,70 @@ function renderThread(force, keepScroll) {
   t.runs.filter(r => !used.has(r.id) && (["queued", "running"].includes(r.status) || r.events.length))
     .forEach(r => items.push({ at: r.started_at || r.created_at, r, tail: ["queued", "running"].includes(r.status) }));
   items.sort((a, b) => ((a.tail ? 1 : 0) - (b.tail ? 1 : 0)) || (new Date(a.at) - new Date(b.at)));
-  const a = t.agent || agentOf(t.assignee);
-  let html = items.map(({ m, r }) => {
+  const owner = t.agent || agentOf(t.assignee);
+  let html = goalHtml(t) + items.map(({ m, r }) => {
     if (r) return logHtml(r, false);
     if (m.author === "board") return `<div class="msg user"><div class="bubble">${esc(m.body)}</div></div>`;
     if (m.author === "system") {
       const run = m.run_id && runs[m.run_id];
-      return `${run ? logHtml(run, false) : ""}<div class="sys ${/could not answer|failed/.test(m.body) ? "bad" : ""}"><span>↳</span><div class="md">${md(linkify(m.body))}</div></div>`;
+      return `${run ? logHtml(run, false) : ""}<div class="sys ${/failed|blocked/.test(m.body) ? "bad" : ""}"><span>↳</span><div class="md">${md(linkify(m.body))}</div></div>`;
     }
     const run = m.run_id && runs[m.run_id];
     return `<div class="msg">${run ? logHtml(run, true) : ""}<div class="who">${av(agentOf(m.author))}${esc(label(agentOf(m.author)))}<span class="faint small">${clock(m.at)}</span></div>
-      <div class="md">${md(m.body)}</div></div>`;
+      <div class="md">${md(linkify(m.body))}</div></div>`;
   }).join("");
-  if (S.pending && S.pending.thread == t.id) html += `<div class="msg user"><div class="bubble" style="opacity:.6">${esc(S.pending.body)}</div></div>`;
-  if (!a.ready && t.agent) html += `<div class="working-line"><span class="spin"></span>${esc(label(a))} is starting its sandbox (first start takes a few minutes).</div>`;
-  if (!t.agent) html += `<div class="sys bad"><span>!</span><div>This agent no longer exists (its project ended). Start a new thread to continue.</div></div>`;
-  $("#conv").innerHTML = html || `<p class="empty">No messages yet.</p>`;
+  if (S.pending && S.pending.task == t.id) html += `<div class="msg user"><div class="bubble" style="opacity:.6">${esc(S.pending.body)}</div></div>`;
+  if (t.agent && !owner.ready) html += `<div class="working-line"><span class="spin"></span>${esc(label(owner))} is starting its sandbox (the first start takes a few minutes).</div>`;
+  if (!t.agent && isOpen(t)) html += `<div class="sys bad"><span>!</span><div>The owner ${esc(t.assignee || "")} no longer exists (its project ended).</div></div>`;
+  $("#conv").innerHTML = html;
   $("#rail").innerHTML = railHtml(t);
+  $("#top-state") && ($("#top-state").innerHTML = stateHtml(t));
+  $("#top-actions") && ($("#top-actions").innerHTML = topActions(t));
   if (!keepScroll && (force || nearBottom)) { const s = $("#scroller"); s.scrollTop = s.scrollHeight; }
 }
-function linkify(text) { return String(text).replace(/(^|\s)#(\d+)\b/g, (m, s, id) => `${s}[#${id}](#/work/${id})`); }
 function railHtml(t) {
   const a = t.agent || agentOf(t.assignee);
-  return `<h4>Talking to</h4><div class="card" style="margin-bottom:16px"><div class="row">${av(a, "lg")}<div style="min-width:0"><div class="ct">${esc(label(a))}</div>
+  const child = c => `<a class="card" href="#/t/${c.id}"><div class="row" style="gap:6px;flex-wrap:nowrap">${av(agentOf(c.assignee))}<div class="ct" style="flex:1;min-width:0;white-space:nowrap">${esc(c.title)}</div></div>
+      <div style="margin-top:4px">${stateHtml(c)}</div>
+      ${c.summary && ["done", "blocked"].includes(c.status) ? `<div class="small muted" style="margin-top:4px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(c.summary)}</div>` : ""}</a>`;
+  return `<h4>Owner</h4><div class="card" style="margin-bottom:16px"><div class="row">${av(a, "lg")}<div style="min-width:0"><div class="ct">${esc(label(a))}</div>
       <div class="small muted">${esc(a.name)}${a.role ? ` · ${esc(a.role)}` : ""}</div></div></div>
       ${a.description ? `<div class="small muted" style="margin-top:8px">${esc(a.description)}</div>` : ""}
       ${t.session ? `<div class="small" style="margin-top:8px"><a href="${esc(transcript(t.session))}" target="_blank">Session transcript ↗</a></div>` : ""}</div>
-    ${t.project ? `<h4>Project</h4><a class="card" href="#/p/${t.project.id}" style="margin-bottom:16px"><div class="ct">${esc(t.project.title)}</div>
+    ${t.next_wake_at ? `<h4>Scheduled</h4><div class="card small" style="margin-bottom:16px">Next check at <b>${clock(t.next_wake_at)}</b><div class="muted">${esc(t.wake_note || "")}</div></div>` : ""}
+    ${t.project ? `<h4>Project</h4><a class="card" href="#/p/${t.project.id}" style="margin-bottom:16px"><div class="ct">▣ ${esc(t.project.title)}</div>
       <div class="row small" style="margin-top:4px">${statusText(t.project.status)}${t.project.deploy_url ? `<span class="muted">· site live</span>` : ""}</div></a>` : ""}
-    <h4>Started from here</h4>
-    ${t.projects.map(p => `<a class="card" href="#/p/${p.id}"><div class="ct">▣ ${esc(p.title)}</div>
-      <div class="row small" style="margin-top:4px">${statusText(p.status)}<span class="muted">· ${esc(p.agent_name || "lead not hired yet")}</span></div>
-      ${p.deploy_url ? `<div class="small" style="margin-top:4px"><span class="muted">${esc(p.deploy_url)}</span></div>` : ""}</a>`).join("")}
-    ${t.work.filter(w => !t.projects.some(p => w.title.endsWith(p.title))).map(w => `<a class="card" href="#/work/${w.id}"><div class="ct">#${w.id} ${esc(w.title)}</div>
-      <div class="row small" style="margin-top:4px">${statusText(w.status)}<span class="muted">· ${esc(w.assignee || "unassigned")}</span></div>
-      ${w.summary && ["done", "blocked"].includes(w.status) ? `<div class="small muted" style="margin-top:4px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(w.summary)}</div>` : ""}</a>`).join("")}
-    ${t.projects.length || t.work.length ? "" : `<p class="small muted" style="margin:0">Projects and tasks the agent starts from this thread show up here with live status.</p>`}`;
+    ${t.projects.length ? `<h4>Projects started</h4>${t.projects.map(p => `<a class="card" href="#/p/${p.id}"><div class="ct">▣ ${esc(p.title)}</div>
+      <div class="row small" style="margin-top:4px">${statusText(p.status)}<span class="muted">· ${esc(p.agent_name || "manager not hired yet")}</span></div></a>`).join("")}<div style="height:8px"></div>` : ""}
+    <h4>Sub-tasks</h4>${t.children.length ? t.children.map(child).join("") : `<p class="small muted" style="margin:0">Work this task hands to managers and specialists shows up here with live status.</p>`}`;
 }
-async function renameThread(id) { const title = prompt("Thread title", S.thread?.title || ""); if (title) await act(() => post(`/api/threads/${id}/rename`, { title }), "Renamed"); }
-async function archiveThread(id) { await act(() => post(`/api/threads/${id}/archive`), "Archived"); location.hash = "#/"; }
-async function archiveView() {
-  const r = await api("/api/threads?archived=1");
-  return `${topbar("Archived threads")}<div class="scroll"><div class="page">
-    ${r.threads.length ? `<table>${r.threads.map(t => `<tr class="click" onclick="location.hash='#/t/${t.id}'"><td>${esc(t.title)}</td><td class="small muted">${esc(t.assignee)}</td><td class="small muted">${ago(t.updated)} ago</td></tr>`).join("")}</table>`
-      : `<p class="empty">Nothing archived. Sending a message to an archived thread brings it back.</p>`}</div></div>`;
-}
+async function renameTask(id) { const title = prompt("Task title", S.task?.title || ""); if (title) await act(() => post(`/api/tasks/${id}/rename`, { title }), "Renamed"); }
+async function editGoal(id) { const goal = prompt("Goal: what does done look like?", S.task?.goal || ""); if (goal !== null && goal.trim()) await act(() => post(`/api/tasks/${id}/goal`, { goal }), "Goal updated; the owner is told"); }
 
-// ---------- Project
+// ---------- Project (a manager)
 async function projectView(id) {
   const p = await api(`/api/projects/${id}`);
   const live = ["active", "queued"].includes(p.status);
-  const tree = (parent, depth) => p.issues.filter(i => (i.parent_id || null) === parent || (parent === null && i.parent_id && !p.issues.some(x => x.id === i.parent_id)))
-    .map(i => `<tr class="click" onclick="location.hash='#/work/${i.id}'"><td style="padding-left:${10 + depth * 18}px">${depth ? "↳ " : ""}#${i.id} ${esc(i.title)}</td>
-      <td>${statusText(i.status)}</td><td class="small muted">${esc(i.assignee || "")}</td></tr>${tree(i.id, depth + 1)}`).join("");
+  const byParent = {}; p.tasks.forEach(t => (byParent[t.parent_id || 0] ||= []).push(t));
+  const ids = new Set(p.tasks.map(t => t.id));
+  const tree = (list, depth) => (list || []).map(t => `<tr class="click" onclick="location.hash='#/t/${t.id}'"><td style="padding-left:${10 + depth * 18}px">${depth ? "↳ " : ""}${esc(t.title)}</td>
+      <td>${stateHtml(t)}</td><td class="small muted">${esc(t.assignee || "")}</td></tr>${tree(byParent[t.id], depth + 1)}`).join("");
+  const roots = p.tasks.filter(t => !t.parent_id || !ids.has(t.parent_id));
   return `${topbar(esc(p.title), `${statusText(p.status)}<span class="sp"></span>
       ${p.deploy_url ? `<a class="btn" href="${esc(p.deploy_url)}" target="_blank">Open site ↗</a>` : ""}
-      ${live ? `<button class="btn ghost" onclick="if(confirm('Stop this project and cancel its open work?')) act(() => post('/api/projects/${p.id}/stop'), 'Stopped')">Stop</button>` : ""}
-      <button class="btn primary" onclick="newIn(${p.id})">New thread</button>`)}
+      ${live ? `<button class="btn ghost" onclick="if(confirm('Stop this project and cancel its open tasks?')) act(() => post('/api/projects/${p.id}/stop'), 'Stopped')">Stop</button>` : ""}
+      ${p.agent_name && live ? `<button class="btn primary" onclick="newFor('${esc(p.agent_name)}')">New task for its manager</button>` : ""}`)}
   <div class="scroll"><div class="page"><div class="grid2"><div>
-    <div class="row small muted" style="margin-bottom:14px">${p.agent_name ? `${av(agentOf(p.agent_name))} lead <b style="color:var(--text)">${esc(p.agent_name)}</b>` : "lead not hired yet"}
-      · from ${esc(p.created_by || "board")}${p.thread_id ? ` · <a href="#/t/${p.thread_id}">origin thread</a>` : ""}${p.session ? ` · <a href="${esc(transcript(p.session))}" target="_blank">lead session ↗</a>` : ""}</div>
-    <h3 style="margin-top:0">Brief</h3><div class="card md">${md(p.brief)}</div>
+    <div class="row small muted" style="margin-bottom:14px">${p.agent_name ? `${av(agentOf(p.agent_name))} manager <b style="color:var(--text)">${esc(p.agent_name)}</b>` : "manager not hired yet"}
+      · from ${esc(p.created_by || "board")}${p.parent_task_id ? ` · <a href="#/t/${p.parent_task_id}">started by task #${p.parent_task_id}</a>` : ""}${p.session ? ` · <a href="${esc(transcript(p.session))}" target="_blank">manager session ↗</a>` : ""}</div>
+    ${p.goal ? `<h3 style="margin-top:0">Goal</h3><div class="card">${esc(p.goal)}</div>` : ""}
+    <h3 ${p.goal ? "" : `style="margin-top:0"`}>Brief</h3><div class="card md">${md(p.brief)}</div>
     ${p.notes ? `<h3>Status notes</h3><div class="card md">${md(p.notes)}</div>` : ""}
-    <h3>Threads</h3>${p.threads.length ? `<table>${p.threads.map(t => `<tr class="click" onclick="location.hash='#/t/${t.id}'"><td>${t.working ? `<span class="spin" style="display:inline-block;vertical-align:-2px"></span> ` : ""}${esc(t.title)}</td>
-      <td class="small muted">${esc(t.assignee)}</td><td class="small muted">${ago(t.updated)}</td></tr>`).join("")}</table>` : `<p class="empty">No threads. <a href="javascript:newIn(${p.id})">Talk to the lead</a>.</p>`}
-    <h3>Work</h3>${p.issues.length ? `<table>${tree(null, 0)}</table>` : `<p class="empty">Nothing yet.</p>`}
+    <h3>Tasks</h3>${p.tasks.length ? `<table>${tree(roots, 0)}</table>` : `<p class="empty">Nothing yet.</p>`}
     <h3>Recent runs</h3>${p.runs.length ? `<table>${p.runs.slice(0, 12).map(r => `<tr class="click" onclick="location.hash='#/runs/${r.id}'"><td class="small">${esc(r.agent)}</td><td class="small">${esc(r.issue_title || "")}</td>
       <td>${statusText(r.status)}</td><td class="small muted">${dur(r.seconds)}</td></tr>`).join("")}</table>` : `<p class="empty">No runs yet.</p>`}
   </div><div>
-    ${p.deploy_url ? `<h3 style="margin-top:0">Live preview</h3><iframe class="preview" src="${esc(p.deploy_url)}"></iframe>` : `<h3 style="margin-top:0">Live preview</h3><p class="empty">Appears once infra publishes the site.</p>`}
+    <h3 style="margin-top:0">Live preview</h3>${p.deploy_url ? `<iframe class="preview" src="${esc(p.deploy_url)}"></iframe>` : `<p class="empty">Appears once infra publishes the site.</p>`}
     <h3>Files</h3>${p.files.length ? `<table>${p.files.map(f => `<tr class="click" onclick="viewFile(${p.id}, this.dataset.path)" data-path="${esc(f.path)}"><td class="mono small">${esc(f.path)}</td>
       <td class="small muted">${f.bytes} B</td></tr>`).join("")}</table><pre class="box" id="file-view" style="display:none;margin-top:8px"></pre>` : `<p class="empty">No files yet.</p>`}
     ${p.rationale ? `<h3>Why</h3><div class="card md small">${md(p.rationale)}</div>` : ""}
@@ -594,14 +618,6 @@ async function projectView(id) {
 async function viewFile(id, path) {
   const res = await fetch(`/api/projects/${id}/file?path=${encodeURIComponent(path)}`);
   const el = $("#file-view"); el.style.display = "block"; el.textContent = `${path}\n\n${await res.text()}`;
-}
-function openProject() { const d = $("#dlg-project"); d.querySelector("form").reset(); d.showModal(); }
-async function submitProject(e) {
-  e.preventDefault(); const f = new FormData(e.target);
-  try { const r = await post("/api/projects", { title: f.get("title"), brief: f.get("brief") }); e.target.closest("dialog").close();
-    await loadSide(); location.hash = `#/p/${r.id}`; toast("Project created; the lead starts when a slot is free"); }
-  catch (err) { toast("Error: " + err.message); }
-  return false;
 }
 
 // ---------- Agents
@@ -619,16 +635,16 @@ async function agentsView() {
     return `<div class="card"><div class="row">${av(a, "lg")}<div style="min-width:0;flex:1"><div class="ct">${esc(label(a))}</div><div class="small muted">${esc(a.name)} · ${esc(a.role)}</div></div>
       <span class="status"><span class="dot ${{ starting: "queued", paused: "stopped", working: "working", ready: "done" }[state]}"></span>${state}</span></div>
       <div class="small muted" style="margin:8px 0">${esc(a.description)}</div>
-      <div class="small muted">${a.open_issues} open · ${a.runs_today}/${a.budget_per_day} runs today · ${a.heartbeat_minutes ? `heartbeat ${a.heartbeat_minutes}m` : "no heartbeat"}</div>
-      <div class="row" style="margin-top:10px"><button class="btn primary" onclick="S.newAgent='${esc(a.name)}';S.newProject='';location.hash='#/'">Chat</button>
+      <div class="small muted">${a.open_issues} open tasks · ${a.runs_today}/${a.budget_per_day} runs today · ${a.heartbeat_minutes ? `heartbeat ${a.heartbeat_minutes}m` : "no heartbeat"}</div>
+      <div class="row" style="margin-top:10px"><button class="btn primary" onclick="newFor('${esc(a.name)}')">New task</button>
         <button class="btn" onclick="act(() => post('/api/agents/${esc(a.name)}/run'), 'Woken')">Run now</button>
         <button class="btn ghost" onclick="act(() => post('/api/agents/${esc(a.name)}/${a.paused ? "resume" : "pause"}'), 'Saved')">${a.paused ? "Resume" : "Pause"}</button>
         <button class="btn ghost" onclick='openAgent(${JSON.stringify(a.name)}, ${a.heartbeat_minutes}, ${a.budget_per_day})'>Settings</button>
         <a class="btn ghost" target="_blank" href="${uiUrl()}/agents/kagent/${encodeURIComponent(a.name)}">kagent ↗</a></div></div>`;
   };
   return `${topbar("Agents")}<div class="scroll"><div class="page">
-    <p class="lead">Every agent runs in its own Agent Substrate sandbox and sleeps between turns. It wakes when you message it, a task
-      is assigned to it, work it delegated finishes, its heartbeat fires, or you click Run now.</p>
+    <p class="lead">You talk to the master manager. It starts projects, each with its own manager, and hands work to specialists.
+      Every agent runs in its own Agent Substrate sandbox and sleeps until an event wakes it.</p>
     <div class="org-level"><div class="card" style="text-align:center;width:auto"><b>You (the board)</b></div></div>
     ${levels.map(l => `<div class="org-level">${l.map(card).join("")}</div>`).join("")}</div></div>`;
 }
@@ -642,53 +658,18 @@ async function submitAgent(e) {
   e.target.closest("dialog").close(); return false;
 }
 
-// ---------- Work (issues agents hand each other)
-async function workView(id) {
-  if (id) return issueView(id);
-  const rows = await api("/api/issues");
-  return `${topbar("Work")}<div class="scroll"><div class="page">
-    <p class="lead">Tasks agents hand each other, routine heartbeat checks and project work. You mostly steer this from threads.</p>
-    ${rows.length ? `<table><tr><th>#</th><th>Task</th><th>Status</th><th>Assignee</th><th>From</th><th>Updated</th></tr>
-    ${rows.map(i => `<tr class="click" onclick="location.hash='#/work/${i.id}'"><td class="muted">${i.id}</td>
-      <td>${esc(i.title)}${i.parent_id ? ` <span class="faint small">↳ #${i.parent_id}</span>` : ""}${i.sub_issues ? ` <span class="tag">${i.sub_issues} sub</span>` : ""}</td>
-      <td>${statusText(i.status)}</td><td class="small">${esc(i.assignee || "—")}</td><td class="small muted">${esc(i.created_by)}</td><td class="small muted">${esc(i.updated)}</td></tr>`).join("")}</table>` : `<p class="empty">No tasks yet.</p>`}
-  </div></div>`;
-}
-async function issueView(id) {
-  const i = await api(`/api/issues/${id}`);
-  const closed = ["done", "cancelled"].includes(i.status);
-  return `${topbar(`#${i.id} ${esc(i.title)}`, `${statusText(i.status)}<span class="sp"></span>
-      ${closed ? `<button class="btn" onclick="act(() => post('/api/issues/${i.id}/status', {status:'todo'}), 'Reopened')">Reopen</button>`
-        : `<button class="btn" onclick="act(() => post('/api/issues/${i.id}/wake'), 'Woken')">Wake assignee</button>
-           <button class="btn ghost" onclick="act(() => post('/api/issues/${i.id}/status', {status:'cancelled', summary:'Cancelled by the board.'}), 'Cancelled')">Cancel</button>`}`)}
-  <div class="scroll"><div class="page"><div class="grid2"><div>
-    <div class="small muted" style="margin-bottom:12px">from ${esc(i.created_by)} · assigned to <b style="color:var(--text)">${esc(i.assignee || "nobody")}</b>
-      ${i.parent ? ` · parent <a href="${i.parent.kind === "chat" ? "#/t/" : "#/work/"}${i.parent.id}">#${i.parent.id} ${esc(i.parent.title)}</a>` : ""}${i.project_id ? ` · <a href="#/p/${i.project_id}">project</a>` : ""}</div>
-    ${i.description ? `<div class="card md">${md(i.description)}</div>` : ""}
-    ${i.summary ? `<h3>Result</h3><div class="card md">${md(i.summary)}</div>` : ""}
-    <h3>Comments</h3>${i.comments.length ? i.comments.map(c => `<div class="card" style="margin-bottom:8px"><div class="who">${av(agentOf(c.author))}${esc(c.author)}<span class="faint small">${esc(c.at)}</span></div><div class="md">${md(c.body)}</div></div>`).join("") : `<p class="empty">None.</p>`}
-    <textarea class="field" id="comment" placeholder="Comment as the board. The assignee is woken."></textarea>
-    <div class="row" style="margin-top:8px"><button class="btn primary" onclick="sendComment(${i.id})">Comment</button></div>
-  </div><div>
-    <h3 style="margin-top:0">Sub-tasks</h3>${i.sub_issues.length ? `<table>${i.sub_issues.map(s => `<tr class="click" onclick="location.hash='#/work/${s.id}'"><td>#${s.id} ${esc(s.title)}</td><td>${statusText(s.status)}</td></tr>`).join("")}</table>` : `<p class="empty">None.</p>`}
-    <h3>Runs</h3>${i.runs.length ? `<table>${i.runs.map(r => `<tr class="click" onclick="location.hash='#/runs/${r.id}'"><td class="small">${esc(r.agent)}<div class="muted">${esc(r.trigger)} · ${esc(r.started || "queued")}</div></td>
-      <td>${statusText(r.status)}<div class="small muted">${r.seconds != null ? dur(r.seconds) : ""}</div></td></tr>`).join("")}</table>` : `<p class="empty">No runs yet.</p>`}
-  </div></div></div></div>`;
-}
-async function sendComment(id) { const body = $("#comment").value.trim(); if (body) await act(() => post(`/api/issues/${id}/comment`, { body }), "Sent"); }
-
 // ---------- Runs
 async function runsView(id) {
   if (id) {
     const r = await api(`/api/runs/${id}`);
     return `${topbar(`Run #${r.id}`, `${statusText(r.status)}<span class="sp"></span>${r.session ? `<a class="btn" href="${esc(transcript(r.session))}" target="_blank">Transcript ↗</a>` : ""}`)}
-    <div class="scroll"><div class="conv"><p class="small muted">${esc(r.agent)} · ${esc(r.trigger)} · <a href="${r.kind === "chat" ? "#/t/" : "#/work/"}${r.issue_id}">${esc(r.issue_title || "")}</a></p>
-      <div class="log"><div class="log-body" style="max-height:none;border-top:0">${r.events.length ? eventsHtml({ ...r, events: r.events }, false) : `<div class="ev faint">No recorded steps (runs before live recording only kept the final reply).</div>`}</div></div>
+    <div class="scroll"><div class="conv"><p class="small muted">${esc(r.agent)} · ${esc(r.trigger)} · <a href="#/t/${r.issue_id}">${esc(r.issue_title || "")}</a></p>
+      <div class="log"><div class="log-body" style="max-height:none;border-top:0">${r.events.length ? eventsHtml({ ...r, events: r.events }, false) : `<div class="ev faint">No recorded steps.</div>`}</div></div>
       ${r.output ? `<h3>${r.status === "done" ? "Reply" : "Output"}</h3><div class="card md">${md(r.output)}</div>` : ""}</div></div>`;
   }
   const rows = await api("/api/runs");
-  return `${topbar("Runs")}<div class="scroll"><div class="page"><p class="lead">One run is one agent turn in its kagent session.</p>
-  <table><tr><th>#</th><th>Agent</th><th>On</th><th>Trigger</th><th>Status</th><th>When</th></tr>
+  return `${topbar("Runs")}<div class="scroll"><div class="page"><p class="lead">One run is one agent turn, woken by an event on a task.</p>
+  <table><tr><th>#</th><th>Agent</th><th>Task</th><th>Woken by</th><th>Status</th><th>When</th></tr>
   ${rows.map(r => `<tr class="click" onclick="location.hash='#/runs/${r.id}'"><td class="muted">${r.id}</td><td class="small">${esc(r.agent)}</td><td class="small">${esc(r.issue_title || "")}</td>
     <td class="small muted">${esc(r.trigger)}</td><td>${statusText(r.status)}</td><td class="small muted">${esc(r.at)}${r.seconds != null ? ` · ${dur(r.seconds)}` : ""}</td></tr>`).join("")}</table></div></div>`;
 }
@@ -698,7 +679,7 @@ async function toolsView() {
   const rows = await api("/api/tools");
   return `${topbar("Tools & MCP")}<div class="scroll"><div class="page">
   <p class="lead">Every agent connects to one MCP endpoint, agentgateway, with its role's key and sees only the tools the catalog
-    (<span class="mono">values.yaml → mcp</span>) allows. This list is asked live from the gateway with each role's key.</p>
+    (<span class="mono">chart/values.yaml → mcp</span>) allows. This list is asked live from the gateway with each role's key.</p>
   <table><tr><th>Role</th><th>Agents</th><th>Tools visible through the gateway</th></tr>
   ${rows.map(r => `<tr><td><b>${esc(r.role)}</b></td><td class="small">${esc(r.agents.join(", ") || "—")}</td>
     <td>${r.error ? `<span class="small" style="color:var(--bad)">${esc(r.error)}</span>` : r.tools.map(t => `<span class="tag">${esc(t)}</span>`).join("")}</td></tr>`).join("")}</table>
@@ -722,22 +703,25 @@ async function callTool() {
 async function activityView() {
   const rows = await api("/api/activity");
   return `${topbar("Activity")}<div class="scroll"><div class="page"><table>${rows.map(a => `<tr><td class="small muted" style="white-space:nowrap">${esc(a.at)}</td>
-    <td><b>${esc(a.actor)}</b> ${esc(a.action)} ${a.issue_id ? `<a href="#/work/${a.issue_id}">#${a.issue_id}</a>` : ""}${a.project_id ? ` <a href="#/p/${a.project_id}">project ${a.project_id}</a>` : ""}
+    <td><b>${esc(a.actor)}</b> ${esc(a.action)} ${a.issue_id ? `<a href="#/t/${a.issue_id}">#${a.issue_id}</a>` : ""}${a.project_id ? ` <a href="#/p/${a.project_id}">project ${a.project_id}</a>` : ""}
     <div class="small muted">${esc(a.detail)}</div></td></tr>`).join("")}</table></div></div>`;
 }
 async function settingsView() {
-  const s = S.side, h = s.hosts || {};
+  const s = S.side, h = s.hosts || {}, host = esc(h.tasks || location.host);
   return `${topbar("Settings")}<div class="scroll"><div class="page" style="max-width:760px">
     <div class="card"><label style="margin-top:0">Company mission (every agent sees it on every turn)</label><textarea class="field" id="mission">${esc(s.mission)}</textarea>
-      <label>Max active projects</label><input id="maxp" type="number" min="0" value="${s.max_active_projects}" style="width:120px">
+      <label>Max active projects (each has its own manager)</label><input id="maxp" type="number" min="0" value="${s.max_active_projects}" style="width:120px">
       <div class="row" style="margin-top:12px"><button class="btn primary" onclick="saveSettings()">Save</button></div></div>
     <h3>Links</h3><div class="card small">
       <div><a href="${esc(uiUrl())}" target="_blank">kagent UI ↗</a> agents and session transcripts</div>
       ${h.browser ? `<div><a href="https://${esc(h.browser)}" target="_blank">Live browser ↗</a> the Chromium agents drive</div>` : ""}
       ${h.llm ? `<div><a href="https://${esc(h.llm)}/healthz" target="_blank">LLM proxy health ↗</a> hours left on the ChatGPT token</div>` : ""}</div>
-    <h3>Webhook</h3><div class="card"><p class="small" style="margin-top:0">Starts a thread with the CEO from anywhere on the LAN:</p>
-      <pre class="box">curl -X POST https://${esc(h.tasks || location.host)}/webhook -H 'content-type: application/json' \\
-  -d '{"goal":"Check that https://swarm.montalabs.com loads"}'</pre></div></div></div>`;
+    <h3>Events from other systems</h3><div class="card"><p class="small" style="margin-top:0">Start a task for the master manager:</p>
+      <pre class="box">curl -X POST https://${host}/webhook -H 'content-type: application/json' \\
+  -d '{"goal":"Check that https://swarm.montalabs.com loads"}'</pre>
+      <p class="small">Wake a task's owner with an event (CI result, monitor alert, …):</p>
+      <pre class="box">curl -X POST https://${host}/api/tasks/&lt;id&gt;/events -H 'content-type: application/json' \\
+  -d '{"source":"ci","text":"Deploy of v2 failed: health check timed out"}'</pre></div></div></div>`;
 }
 function saveSettings() { act(() => post("/api/settings", { mission: $("#mission").value, max_active_projects: Number($("#maxp").value) }), "Saved"); }
 
@@ -745,14 +729,14 @@ function saveSettings() { act(() => post("/api/settings", { mission: $("#mission
 async function refresh(force) {
   try { await loadSide(); renderSide(); } catch (e) {}
   const [view, id] = S.route;
-  if (view === "t") { try { await threadView(id, false); } catch (e) {} }
+  if (view === "t") { try { await taskView(id, false); } catch (e) {} }
   else if (view) await renderMain(false);
 }
 let tick = 0;
 setInterval(() => {
   tick++;
-  const working = S.thread && (S.thread.runs.some(r => ["queued", "running"].includes(r.status)) || !S.thread.agent?.ready);
-  if (S.route[0] === "t" && working) { threadView(S.route[1], false).catch(() => {}); if (tick % 4 === 0) loadSide().then(renderSide).catch(() => {}); }
+  const live = S.task && (S.task.runs.some(r => ["queued", "running"].includes(r.status)) || (S.task.agent && !S.task.agent.ready));
+  if (S.route[0] === "t" && live) { taskView(S.route[1], false).catch(() => {}); if (tick % 4 === 0) loadSide().then(renderSide).catch(() => {}); }
   else if (tick % 4 === 0) refresh(false);
 }, 1000);
 
