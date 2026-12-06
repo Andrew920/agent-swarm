@@ -66,6 +66,8 @@ spec:
       labels: {app: swarm-api}
       annotations:
         checksum/keys: {{ .Values.toolsKey | sha256sum }}
+        # Bumped by the deploying side when the OpenAI key Secret changes, so the pod picks it up.
+        voice/key-revision: {{ .Values.voice.keyRevision | default 0 | quote }}
     spec:
       automountServiceAccountToken: false
       {{- include "swarm.pullSecrets" . | nindent 6 }}

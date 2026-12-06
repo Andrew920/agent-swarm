@@ -35,6 +35,7 @@ voice:
   backendModel: gpt-5.6-terra
   voice: marin
   maxSeconds: 480
+  keyRevision: 0
 
 # MCP catalog. Every agent connects to one endpoint (agentgateway) with its role's key and sees only
 # the tools listed for its role. "*" allows every tool of that server.
