@@ -584,6 +584,11 @@ mcp = FastMCP("swarm-board", stateless_http=True, json_response=True, host="0.0.
               transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 
 
+def owns(task_id, author):
+    """The owner's own status change needs no timeline note: its reply follows at the end of the turn."""
+    return bool(one("select 1 from issues where id=%s and assignee=%s", task_id, author))
+
+
 @mcp.tool()
 def list_agents(role: str = "") -> list[dict]:
     """The org: every agent's name, role, title, manager, whether it is ready or paused, and open tasks.
@@ -659,14 +664,14 @@ def update_task(task_id: int, author: str, status: str = "", summary: str = "", 
     if status:
         if status not in ("in_progress", "blocked", "done", "cancelled"):
             return "status must be in_progress, blocked, done or cancelled"
-        set_status(task_id, status, summary, author)
+        set_status(task_id, status, summary, author, note=not owns(task_id, author))
     return f"task {task_id} updated"
 
 
 @mcp.tool()
 def complete_task(task_id: int, result: str, author: str) -> str:
     """Mark your task done because its goal is met. The result says what was delivered, with evidence and URLs."""
-    set_status(task_id, "done", result, author)
+    set_status(task_id, "done", result, author, note=not owns(task_id, author))
     return f"task {task_id} done"
 
 
