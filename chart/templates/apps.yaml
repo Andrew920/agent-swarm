@@ -82,6 +82,13 @@ spec:
             - {name: UI_HOST, value: {{ .Values.hosts.ui | quote }}}
             - {name: HOSTS, value: {{ toJson .Values.hosts | quote }}}
             - {name: GATEWAY_URL, value: "http://swarm-gateway/mcp"}
+            - {name: VOICE_MODEL, value: {{ .Values.voice.model | quote }}}
+            - {name: VOICE_BACKEND_MODEL, value: {{ .Values.voice.backendModel | quote }}}
+            - {name: VOICE_VOICE, value: {{ .Values.voice.voice | quote }}}
+            - {name: VOICE_MAX_SECONDS, value: {{ .Values.voice.maxSeconds | quote }}}
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef: {name: swarm-openai, key: API_KEY, optional: true}
             # Shared with the installer sidecar, which syncs the agent registry through /internal.
             - name: INTERNAL_KEY
               valueFrom:

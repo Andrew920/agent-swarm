@@ -9,6 +9,7 @@ mod menu;
 mod sync;
 mod time;
 mod ui;
+mod voice;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -50,6 +51,8 @@ pub struct App {
     pub folded_runs: HashSet<i64>,
     pub open_tools: HashSet<String>,
     pub help: bool,
+    /// A voice intake conversation, open or just ended.
+    pub talk: Option<voice::Talk>,
     pub toast: Option<(String, Instant)>,
     framed: bool,
 }
@@ -79,6 +82,7 @@ impl App {
             folded_runs: HashSet::new(),
             open_tools: HashSet::new(),
             help: false,
+            talk: None,
             toast: None,
             framed: false,
         }
@@ -199,6 +203,32 @@ impl App {
         }
     }
 
+    /// Start talking a new task through with the intake agent, or end the conversation.
+    pub fn toggle_talk(&mut self, tx: &mut Tx) {
+        match self.talk.as_mut() {
+            Some(t) if t.active() => t.end(),
+            _ => {
+                self.navigate(None, tx);
+                self.talk = Some(voice::start(self.sync.base(), self.handle.clone()));
+                tx.wake_after(Duration::from_secs(1));
+            }
+        }
+    }
+
+    pub fn talk_create(&mut self, tx: &mut Tx) {
+        match self.talk.as_ref().filter(|t| t.active()) {
+            Some(t) => t.create_task(),
+            None => self.notice("Start a conversation first (⌘T).", tx),
+        }
+    }
+
+    pub fn talk_mute(&mut self) {
+        if let Some(t) = self.talk.as_mut() {
+            let m = !t.muted;
+            t.set_muted(m);
+        }
+    }
+
     pub fn open_in_browser(&mut self, tx: &mut Tx) {
         let url = match self.selected {
             Some(id) => format!("{}/#/t/{id}", self.sync.base()),
@@ -217,11 +247,20 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.help = false;
         return true;
     }
+    if matches!(ev.key, rune::Key::Escape) && s.talk.as_ref().is_some_and(|t| t.active()) {
+        s.talk.as_mut().unwrap().end();
+        return true;
+    }
     let _ = tx;
     false
 }
 
-fn poll(s: &mut App, _: f64, _: &mut Tx) -> bool {
+fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
+    // The session clock ticks while a conversation is open.
+    if s.talk.as_ref().is_some_and(|t| t.active()) {
+        tx.wake_after(Duration::from_secs(1));
+        return true;
+    }
     if !s.framed {
         s.framed = rune_mac::remember_frame("Swarm");
     }
@@ -252,6 +291,11 @@ fn scene_task(s: &mut App) {
     }
 }
 
+fn scene_talk(s: &mut App) {
+    scene_board(s);
+    s.talk = Some(voice::sample());
+}
+
 fn main() {
     rune_mac::launch();
     let server = std::env::var("SWARM_URL").unwrap_or_else(|_| DEFAULT_SERVER.to_owned());
@@ -261,7 +305,7 @@ fn main() {
         on_key: Some(on_key),
         poll: Some(poll),
         min_size: Some((760.0, 480.0)),
-        scenes: &[("board", scene_board), ("task", scene_task)],
+        scenes: &[("board", scene_board), ("task", scene_task), ("talk", scene_talk)],
         ..rune::AppSpec::new("Swarm", size, || unreachable!(), ui::view)
     };
     let chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true };

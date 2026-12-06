@@ -16,6 +16,11 @@ rune-mac = { git = "https://github.com/anomalyco/rune", rev = "e5ec031ca96ee5a0f
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2.12", features = ["json"] }
+tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+base64 = "0.22"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = { version = "0.12", default-features = false, features = ["audio_unit", "core_audio"] }
 
 # Rune is pre-release: every Rune line, including these patches, pins the same dev rev.
 [patch.crates-io]

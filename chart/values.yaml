@@ -27,6 +27,15 @@ maxActiveProjects: 2
 dailyRunBudget: 40
 toolsKey: ""  # set by Terraform; per-role MCP keys are derived from it
 
+# Voice intake: a GPT-Live session the apps reach through swarm-api (/api/voice), which holds the OpenAI key
+# (Secret swarm-openai, key API_KEY, from the deploying side; voice is off without it). The voice model talks,
+# the backend model keeps the task spec and starts the task. Sessions end after maxSeconds.
+voice:
+  model: gpt-live-1
+  backendModel: gpt-5.6-terra
+  voice: marin
+  maxSeconds: 480
+
 # MCP catalog. Every agent connects to one endpoint (agentgateway) with its role's key and sees only
 # the tools listed for its role. "*" allows every tool of that server.
 mcp:
@@ -75,6 +84,8 @@ agents:
       - Questions about the company: answer from list_projects, list_tasks and get_task, then complete_task.
       - When sub-tasks report back, check the results against the goal: complete_task with the outcome and
         links, or start the next step. Escalate to the board only for decisions only it can make.
+      - A task that arrives with its goal already set came from a voice intake and is a complete spec: do
+        not ask questions about it; plan it, start the projects and sub-tasks, and see it through.
   tester:
     title: QA tester
     role: tester

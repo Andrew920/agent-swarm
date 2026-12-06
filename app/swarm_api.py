@@ -24,6 +24,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
+import voice
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from psycopg.rows import dict_row
@@ -165,14 +166,16 @@ def new_task(title, goal="", description="", assignee=None, created_by="board", 
     return task
 
 
-def board_task(agent, message, parent_id=None):
-    """A task started by the board: the first message is the brief; the owner's first job is a clear goal."""
-    title = re.sub(r"\s+", " ", message).strip()
-    title = title if len(title) <= 70 else title[:67].rsplit(" ", 1)[0] + "…"
+def board_task(agent, message, parent_id=None, goal="", title=""):
+    """A task started by the board: the first message is the brief. Without a goal (typed tasks), the owner's first
+    job is to set one; voice intake hands over a finished spec with the goal already set."""
+    if not title:
+        title = re.sub(r"\s+", " ", message).strip()
+        title = title if len(title) <= 70 else title[:67].rsplit(" ", 1)[0] + "…"
     project = one("select id from projects where agent_name=%s and status='active'", agent)
-    task = one("insert into issues (title, description, assignee, created_by, parent_id, project_id) "
-               "values (%s, %s, %s, 'board', %s, %s) returning *", title or "New task", message, agent, parent_id,
-               project and project["id"])
+    task = one("insert into issues (title, goal, description, assignee, created_by, parent_id, project_id) "
+               "values (%s, %s, %s, %s, 'board', %s, %s) returning *", title[:200] or "New task", goal or "", message, agent,
+               parent_id, project and project["id"])
     log("board", "started task", f"#{task['id']} with {agent}: {title}", task["id"], task["project_id"])
     add_comment(task["id"], "board", message)
     return task
@@ -868,7 +871,8 @@ async def api_tasks(request: Request):
         agent = one("select name from agents where name=%s", data.get("agent") or "") or resolve_agent(role="manager")
         if not message or not agent:
             return ok({"error": "message and an existing agent are required"}, 400)
-        task = board_task(agent["name"], message, int(data["parent_id"]) if data.get("parent_id") else None)
+        task = board_task(agent["name"], message, int(data["parent_id"]) if data.get("parent_id") else None,
+                          (data.get("goal") or "").strip(), (data.get("title") or "").strip())
         return ok({"id": task["id"]}, 201)
     tasks = query(f"select {TASK_COLUMNS} from issues i where i.status <> 'cancelled' or i.updated_at > now() - interval '2 days' "
                   "order by i.updated_at desc limit 600", list(OPEN))
@@ -1134,6 +1138,35 @@ async def ui(_: Request):
     return HTMLResponse(open(f"{CODE}/ui.html").read())
 
 
+# --- Voice intake (GPT-Live, relayed so the key stays here) -------------------------------------
+
+def voice_context():
+    agents = query("select name, title, role, description from agents where ready order by dynamic, name")
+    projects = query("select id, title, status, agent_name, deploy_url from projects where status in ('active', 'queued') order by id")
+    tasks = query("select id, title, status, assignee from issues where parent_id is null and status = any(%s) "
+                  "order by updated_at desc limit 15", list(OPEN))
+    lines = [f"Mission: {setting('mission', 'not set')}", "Agents:"]
+    lines += [f"- {a['name']} ({a['title'] or a['role']}): {a['description']}" for a in agents]
+    lines += ["Active projects:"] + ([f"- #{p['id']} {p['title']} ({p['status']}, manager {p['agent_name']}"
+                                      f"{', live at ' + p['deploy_url'] if p['deploy_url'] else ''})" for p in projects] or ["- none"])
+    lines += ["Open tasks:"] + ([f"- #{t['id']} {t['title']} ({t['status']}, {t['assignee']})" for t in tasks] or ["- none"])
+    return "\n".join(lines)
+
+
+def voice_task(spec, text):
+    manager = resolve_agent(role="manager")
+    if not manager:
+        raise RuntimeError("no master manager")
+    task = board_task(manager["name"], text, goal=spec.get("goal", ""), title=spec.get("title", ""))
+    log("voice", "started task", f"#{task['id']} {task['title']}", task["id"])
+    return task["id"]
+
+
+async def voice_ws(ws):
+    await voice.relay(ws, os.environ.get("OPENAI_API_KEY", ""), voice_context, voice_task,
+                      lambda detail: log("voice", "intake session", detail))
+
+
 if __name__ == "__main__":
     for statement in SCHEMA.split(";"):
         if statement.strip():
@@ -1147,4 +1180,9 @@ if __name__ == "__main__":
     for run in query("update runs set status='interrupted', finished_at=now() where status='running' returning *"):
         wake(run["agent"], run["issue_id"], "resume", "Your previous run was interrupted by a restart. Continue where you left off.")
     in_background(dispatcher)
-    mcp.run(transport="streamable-http")
+    import uvicorn
+    from starlette.routing import WebSocketRoute
+
+    app = mcp.streamable_http_app()
+    app.router.routes.append(WebSocketRoute("/api/voice", voice_ws))
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")), ws_ping_interval=20, ws_ping_timeout=20)

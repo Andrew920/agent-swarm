@@ -74,6 +74,17 @@ pub fn view(s: &App, composer: El, k: &Kit) -> El {
             .child(text("What should get done?").font(rune::TextStyle { size: 24.0, ..k.ty.body_medium }).color(c.text_base).align(rune::Align::Center).w_full())
             .child(text(sub).font(k.ty.ui).color(c.text_muted).wrap().align(rune::Align::Center).w_full())
             .child(composer)
+            .child(
+                row().w_full().justify_center().child(
+                    Button::new("Talk it through instead")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .shortcut("⌘T")
+                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.toggle_talk(tx))
+                        .build(k)
+                        .key("talk-start"),
+                ),
+            )
             .child(chips)
             .child(grid),
     )

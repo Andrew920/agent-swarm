@@ -5,6 +5,7 @@ pub mod home;
 pub mod inspector;
 pub mod parts;
 pub mod sidebar;
+pub mod talk;
 pub mod task;
 
 use rune::{Cx, El, ScrollSpec, Spring, col, row, text};
@@ -76,8 +77,11 @@ fn help_panel(k: &Kit) -> El {
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = Kit::neutral(cx.system_dark());
+    let talking = s.talk.as_ref().filter(|_| s.selected.is_none());
     let main = if s.help {
         col().key("main-help").w_full().h_full().center().padding(24.0).child(help_panel(&k))
+    } else if let Some(t) = talking {
+        talk::view(s, t, &k)
     } else if s.selected.is_some() {
         let thread = match &s.task {
             Some(d) => task::timeline(s, d, &k),
@@ -97,6 +101,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let title = match (&s.task, s.selected) {
         (Some(d), Some(_)) => d.task.title.clone(),
         (None, Some(_)) => String::new(),
+        _ if talking.is_some() => "Talk a task through".to_owned(),
         _ => "New task".to_owned(),
     };
     let mut trailing = row().gap(4.0).center_y();
@@ -128,7 +133,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let needs = sidebar::needs_you(s).len();
     SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar::build(s, &k))
-        .inspector(&s.inspector, |s: &mut App| &mut s.inspector, inspector::view(s, s.task.as_ref().filter(|_| s.selected.is_some()), &k))
+        .inspector(&s.inspector, |s: &mut App| &mut s.inspector, match talking {
+            Some(t) => talk::spec(t, &k),
+            None => inspector::view(s, s.task.as_ref().filter(|_| s.selected.is_some()), &k),
+        })
         .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
