@@ -9,10 +9,54 @@ woken by events, until its goal is met. Unlike Paperclip, every agent runs in it
 1.0.0 sandbox (a gVisor actor that sleeps at zero cost between turns), and managers are hired at runtime
 per project. LAN only, production cluster, namespace `agent-swarm`.
 
+## This repo
+
+| Path | What |
+| --- | --- |
+| `app/swarm_api.py` | The board: tasks, runs, projects, the agents' board tools (MCP) and the dispatcher that wakes agents on events |
+| `app/ui.html` | The web app: one file, vanilla JS (marked and DOMPurify from cdnjs) |
+| `app/llm_proxy.py` | Swaps the generated model key for the copied ChatGPT token |
+| `Dockerfile` | One image for both, with the kagent CLI |
+| `chart/` | Helm chart: the org (`values.yaml`: agents, prompts, MCP catalog), the agent manual, agentgateway, the nested k3s with kagent + Substrate and its installer scripts, Postgres, browser, routes |
+| `desktop/` | **Swarm for macOS**: a native client in Rust on [Rune](https://github.com/anomalyco/rune) (GPU-rendered UI) with T3-style keyboard navigation; see "Mac app" |
+| `.github/workflows/release.yml` | On every push to main: image → `ghcr.io/andrew920/agent-swarm`, chart → `oci://ghcr.io/andrew920/charts/agent-swarm` version `0.2.<run>`, pinned to the image digest |
+
+The infra repo (`agent-swarm.tf` and `agent-swarm/`) only holds the deployment wiring: DNS records, namespace,
+secrets (generated keys, the copied Codex login, the GHCR pull secret) and a `helm_release` of a chart version.
+
+**Ship a change**: push to main, wait for the Release workflow (its summary prints the chart version),
+set `chart_version` in the infra repo's `agent-swarm.tf` and run `terraform apply -target=module.agent_swarm`.
+
+**Run the board locally** against a local Postgres:
+
+```sh
+uv run --no-project --with-requirements app/requirements.txt python app/swarm_api.py
 ```
 
 with `DATABASE_URL`, `KAGENT_API`, `INTERNAL_KEY`, `SITES_HOST`, `UI_HOST`, `GATEWAY_URL` and
 `CODE_DIR=app` set (copy `chart/files/manual.md` to `app/` or leave the manual out).
+
+## Mac app
+
+`desktop/` is a native macOS client for the same server: the task sidebar (Needs you, Tasks as a
+tree, Managers, Routines, Done), each task as a thread with live turn steps and Markdown replies, an
+inspector with the owner, schedule and sub-tasks, and a composer that starts tasks for the master
+manager (or any agent). It talks to `SWARM_URL` (default `https://swarm-tasks.montalabs.com`, LAN
+only) and refreshes every second while a task's owner is working.
+
+```sh
+desktop/scripts/bundle.sh          # release build → ~/Applications/Swarm.app
+cd desktop && cargo run            # dev build
+cargo run -- --snap out.png --scene task --size 1240x800   # headless render of live data
+```
+
+Shortcuts (all in the menu bar too): ⌘N / ⌘K new task · ↩ send, ⇧↩ new line · ⌘L focus the
+composer · ⌘1–⌘9 jump to a task · ⌥⌘↑ / ⌥⌘↓ previous / next task · ⌘[ / ⌘] back / forward ·
+⇧⌘U next task that needs you · ⌘R run now · ⇧⌘D done · ⇧⌘E reopen · ⇧⌘⌫ cancel · ⇧⌘B sidebar ·
+⌥⌘I inspector · ⇧⌘H done tasks · ⇧⌘O open in the browser · ⇧⌘R refresh · ⌘/ all shortcuts.
+
+Rune is pre-release: `desktop/Cargo.toml` pins one `dev` revision for Rune and every
+`[patch.crates-io]` entry; bump them together (see Rune's "Bumping Rune").
 
 ```
 you (board) ── tasks / webhook / events ──▶ swarm-api (tasks, runs, schedules, heartbeats, budgets; Postgres)
