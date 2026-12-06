@@ -1,0 +1,106 @@
+# agentgateway: the single MCP endpoint for every agent. Each role authenticates with its own key and
+# sees only the tools the catalog (values.mcp) allows; everything here is generated from that catalog.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-gateway
+data:
+  config.yaml: |
+    mcp:
+      port: 3000
+      prefixMode: never
+      targets:
+{{- range $name, $url := .Values.mcp.servers }}
+      - name: {{ $name }}
+        mcp:
+          host: {{ $url }}
+{{- end }}
+      policies:
+        apiKey:
+          mode: strict
+          keys:
+{{- range $role, $_ := .Values.mcp.roles }}
+          - keyHash: "sha256:{{ include "swarm.toolKey" (list $ $role) | sha256sum }}"
+            metadata: {role: {{ $role }}}
+{{- end }}
+        mcpAuthorization:
+          rules:
+{{- range $role, $servers := .Values.mcp.roles }}
+{{- $parts := list }}
+{{- range $server, $tools := $servers }}
+{{- if eq (toString $tools) "*" }}
+{{- $parts = append $parts (printf "mcp.tool.target == %q" $server) }}
+{{- else }}
+{{- $parts = append $parts (printf "(mcp.tool.target == %q && mcp.tool.name in %s)" $server (toJson $tools)) }}
+{{- end }}
+{{- end }}
+          - {{ printf "apiKey.role == %q && (%s)" $role (join " || " $parts) | quote }}
+{{- end }}
+---
+# Role keys: tool-keys.yaml is the nested-cluster Secret the agents' MCP servers read; tool-keys.json
+# lets the board's tool tester call the gateway as any role.
+apiVersion: v1
+kind: Secret
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-tool-keys
+stringData:
+  tool-keys.yaml: |
+    apiVersion: v1
+    kind: Secret
+    metadata: {name: swarm-tool-keys, namespace: kagent}
+    stringData:
+{{- range $role, $_ := .Values.mcp.roles }}
+      {{ $role }}: "Bearer {{ include "swarm.toolKey" (list $ $role) }}"
+{{- end }}
+  tool-keys.json: |
+    {
+{{- $roles := keys .Values.mcp.roles | sortAlpha }}
+{{- range $i, $role := $roles }}
+      {{ $role | quote }}: {{ include "swarm.toolKey" (list $ $role) | quote }}{{ if lt (add1 $i) (len $roles) }},{{ end }}
+{{- end }}
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: swarm-gateway}
+  template:
+    metadata:
+      labels: {app: swarm-gateway}
+      annotations:
+        checksum/config: {{ printf "%s%s" (toJson .Values.mcp) .Values.toolsKey | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: agentgateway
+          image: {{ .Values.images.agentgateway }}
+          args: [-f, /config/config.yaml]
+          ports:
+            - {name: mcp, containerPort: 3000}
+          readinessProbe:
+            tcpSocket: {port: mcp}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+      volumes:
+        - {name: config, configMap: {name: swarm-gateway}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-gateway
+spec:
+  selector: {app: swarm-gateway}
+  ports:
+    - {name: mcp, port: 80, targetPort: mcp}

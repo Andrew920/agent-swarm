@@ -1,0 +1,119 @@
+# Nested Kubernetes 1.37 for Agent Substrate (needs PodCertificateRequest/ClusterTrustBundle GA).
+# Privileged like a kind node; its own netns, cgroup subtree and disk. Delete the namespace to remove it.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-k3s
+spec:
+  serviceName: swarm-k3s
+  replicas: 1
+  selector:
+    matchLabels: {app: swarm-k3s}
+  template:
+    metadata:
+      labels: {app: swarm-k3s}
+      annotations:
+        # Agents are re-applied live from the mounted ConfigMap; only install inputs restart the pod.
+        checksum/installer: {{ print (.Files.Get "files/install.sh") (toJson .Values.kagent) (toJson .Values.hosts) | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      initContainers:
+        # Nested kubelets exhaust the default inotify limits (same fix as kind); only ever raises them.
+        # The nested node also gets a fixed IP on a dummy interface in the pod network namespace,
+        # because the pod IP changes on every restart and k3s then restarts again to re-register.
+        - name: host-prep
+          image: {{ .Values.images.installer }}
+          command: [sh, -c]
+          args:
+            - >-
+              for kv in fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=524288; do
+              k=${kv%=*}; v=${kv#*=}; cur=$(sysctl -n $k);
+              if [ "$cur" -lt "$v" ]; then sysctl -w $kv; else echo "$k=$cur kept"; fi; done;
+              ip link show swarm0 >/dev/null 2>&1 || ip link add swarm0 type dummy;
+              ip addr replace {{ .Values.nodeIP }}/32 dev swarm0 && ip link set swarm0 up
+          securityContext:
+            privileged: true
+      containers:
+        - name: k3s
+          image: {{ .Values.images.k3s }}
+          # Substrate's atelet uses Bidirectional hostPath mounts, which need a shared root (k3d does the same).
+          command: [/bin/sh, -c, 'mount --make-rshared / && exec /bin/k3s "$@"', k3s]
+          args:
+            - server
+            - --node-name=swarm-node
+            - --node-ip={{ .Values.nodeIP }}
+            - --flannel-iface=swarm0
+            - --disable=traefik,servicelb,metrics-server
+            # Avoid the host cluster's 10.42/10.43 ranges.
+            - --cluster-cidr=10.142.0.0/16
+            - --service-cidr=10.143.0.0/16
+            - --cluster-dns=10.143.0.10
+            - --flannel-backend=host-gw
+            - --kube-proxy-arg=conntrack-max-per-core=0
+            - --write-kubeconfig=/shared/kubeconfig.yaml
+            - --write-kubeconfig-mode=644
+          securityContext:
+            privileged: true
+          ports:
+            - {name: api, containerPort: 6443}
+            - {name: kagent-ui, containerPort: 30080}
+            - {name: kagent-api, containerPort: 30083}
+          resources:
+            requests: {cpu: "1", memory: 4Gi}
+            limits: {cpu: "8", memory: 16Gi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/rancher/k3s}
+            - {name: data, mountPath: /etc/rancher/node, subPath: node-identity}
+            # Substrate composes actor rootfs layers here; overlay whiteouts cannot be created on
+            # the container's own overlay filesystem, so it needs a real volume.
+            - {name: data, mountPath: /var/lib/ate, subPath: ate}
+            - {name: kubelet, mountPath: /var/lib/kubelet}
+            - {name: run, mountPath: /run}
+            - {name: varlog, mountPath: /var/log}
+            - {name: shared, mountPath: /shared}
+        - name: installer
+          image: {{ .Values.images.installer }}
+          command: [bash, /swarm/install.sh]
+          env:
+            - {name: KAGENT_VERSION, value: {{ .Values.kagent.version | quote }}}
+            - {name: SUBSTRATE_VERSION, value: {{ .Values.kagent.substrateVersion | quote }}}
+            - {name: HOME, value: /tmp}
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef: {name: swarm-llm, key: API_KEY}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts:
+            - {name: shared, mountPath: /shared, readOnly: true}
+            - {name: installer, mountPath: /swarm, readOnly: true}
+            - {name: tool-keys, mountPath: /swarm-secrets, readOnly: true}
+      volumes:
+        - {name: kubelet, emptyDir: {}}
+        - {name: run, emptyDir: {medium: Memory, sizeLimit: 512Mi}}
+        - {name: varlog, emptyDir: {}}
+        - {name: shared, emptyDir: {}}
+        - {name: installer, configMap: {name: swarm-installer}}
+        - {name: tool-keys, secret: {secretName: swarm-tool-keys, items: [{key: tool-keys.yaml, path: tool-keys.yaml}]}}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources:
+          requests: {storage: 40Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-k3s
+spec:
+  selector: {app: swarm-k3s}
+  ports:
+    - {name: kagent-ui, port: 8080, targetPort: kagent-ui}
+    - {name: kagent-api, port: 8083, targetPort: kagent-api}

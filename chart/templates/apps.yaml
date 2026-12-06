@@ -1,0 +1,211 @@
+# Task board database (goals, tasks, reports).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-postgres
+spec:
+  serviceName: swarm-postgres
+  replicas: 1
+  selector:
+    matchLabels: {app: swarm-postgres}
+  template:
+    metadata:
+      labels: {app: swarm-postgres}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: {{ .Values.images.postgres }}
+          env:
+            - {name: POSTGRES_USER, value: swarm}
+            - {name: POSTGRES_DB, value: swarm}
+            - {name: POSTGRES_PASSWORD, value: {{ .Values.login.password | quote }}}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports:
+            - {name: postgres, containerPort: 5432}
+          readinessProbe:
+            exec: {command: [pg_isready, -h, 127.0.0.1, -U, swarm, -d, swarm]}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: local-path
+        resources:
+          requests: {storage: 2Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-postgres
+spec:
+  clusterIP: None
+  selector: {app: swarm-postgres}
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: swarm-api}
+  template:
+    metadata:
+      labels: {app: swarm-api}
+      annotations:
+        checksum/keys: {{ .Values.toolsKey | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- include "swarm.pullSecrets" . | nindent 6 }}
+      containers:
+        - name: api
+          image: {{ include "swarm.image" . }}
+          command: [python, swarm_api.py]
+          env:
+            - {name: DATABASE_URL, value: "postgresql://swarm:{{ .Values.login.password }}@swarm-postgres:5432/swarm"}
+            - {name: KAGENT_API, value: "http://swarm-k3s:8083"}
+            - {name: SITES_HOST, value: {{ .Values.hosts.sites | quote }}}
+            - {name: MAX_ACTIVE_PROJECTS, value: {{ .Values.maxActiveProjects | quote }}}
+            - {name: DAILY_RUN_BUDGET, value: {{ .Values.dailyRunBudget | quote }}}
+            - {name: UI_HOST, value: {{ .Values.hosts.ui | quote }}}
+            - {name: HOSTS, value: {{ toJson .Values.hosts | quote }}}
+            - {name: GATEWAY_URL, value: "http://swarm-gateway/mcp"}
+            # Shared with the installer sidecar, which syncs the agent registry through /internal.
+            - name: INTERNAL_KEY
+              valueFrom:
+                secretKeyRef: {name: swarm-llm, key: API_KEY}
+          ports:
+            - {name: http, containerPort: 8000}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          volumeMounts:
+            - {name: tool-keys, mountPath: /keys, readOnly: true}
+      volumes:
+        - {name: tool-keys, secret: {secretName: swarm-tool-keys, items: [{key: tool-keys.json, path: tool-keys.json}]}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-api
+spec:
+  selector: {app: swarm-api}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-llm
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: swarm-llm}
+  template:
+    metadata:
+      labels: {app: swarm-llm}
+    spec:
+      automountServiceAccountToken: false
+      {{- include "swarm.pullSecrets" . | nindent 6 }}
+      containers:
+        - name: proxy
+          image: {{ include "swarm.image" . }}
+          command: [python, llm_proxy.py]
+          env:
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef: {name: swarm-llm, key: API_KEY}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          volumeMounts:
+            - {name: auth, mountPath: /codex, readOnly: true}
+      volumes:
+        - {name: auth, secret: {secretName: swarm-codex-auth}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-llm
+spec:
+  selector: {app: swarm-llm}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+# Shared browser: Chromium on a web desktop (watch it) + Playwright MCP attached over CDP.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-browser
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: swarm-browser}
+  template:
+    metadata:
+      labels: {app: swarm-browser}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: chromium
+          image: {{ .Values.images.chromium }}
+          env:
+            - {name: PUID, value: "1000"}
+            - {name: PGID, value: "1000"}
+            - {name: TZ, value: Europe/Ljubljana}
+            - {name: CUSTOM_USER, value: {{ .Values.login.user | quote }}}
+            - {name: PASSWORD, value: {{ .Values.login.password | quote }}}
+            - {name: CHROME_CLI, value: "--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 --user-data-dir=/config/swarm-profile about:blank"}
+          ports:
+            - {name: desktop, containerPort: 3000}
+          resources:
+            requests: {cpu: 200m, memory: 1Gi}
+            limits: {cpu: "2", memory: 4Gi}
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+        - name: mcp
+          image: {{ .Values.images.playwrightMcp }}
+          args: [--port, "8931", --host, 0.0.0.0, --cdp-endpoint, "http://127.0.0.1:9222", --allowed-hosts, "*"]
+          ports:
+            - {name: mcp, containerPort: 8931}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: "1", memory: 1Gi}
+      volumes:
+        - {name: shm, emptyDir: {medium: Memory, sizeLimit: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-browser
+spec:
+  selector: {app: swarm-browser}
+  ports:
+    - {name: desktop, port: 3000, targetPort: desktop}
+    - {name: mcp, port: 8931, targetPort: mcp}

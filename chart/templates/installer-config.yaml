@@ -1,0 +1,34 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: swarm-installer
+data:
+  install.sh: |
+{{ .Files.Get "files/install.sh" | indent 4 }}
+  sync.sh: |
+{{ .Files.Get "files/sync.sh" | indent 4 }}
+  status.sh: |
+{{ .Files.Get "files/status.sh" | indent 4 }}
+  kagent-values.yaml: |
+    harnesses:
+      kagent: {enabled: false}
+      claude: {enabled: false}
+    kagent-tools:
+      enabled: false
+    providers:
+      openAI:
+        model: {{ .Values.kagent.model | quote }}
+        config:
+          apiFormat: responses
+          baseUrl: https://{{ .Values.hosts.llm }}/v1
+    ui:
+      externalUrl: https://{{ .Values.hosts.ui }}
+    substrateWorkerPool:
+      replicas: 4
+      template:
+        resources:
+          requests: {cpu: 250m, memory: 512Mi}
+          limits: {cpu: "2", memory: 3Gi}
+  agents.yaml: |
+{{ include "swarm.nestedAgents" . | indent 4 }}

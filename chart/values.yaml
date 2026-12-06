@@ -1,0 +1,136 @@
+hosts: {}
+# The board and LLM proxy image, built from this repo. CI sets the digest when it packages the chart.
+image:
+  repository: ghcr.io/andrew920/agent-swarm
+  tag: latest
+  digest: ""
+# Private GHCR image: the deploying side provides a docker-registry secret with this name.
+imagePullSecrets: [swarm-ghcr]
+images:
+  k3s: rancher/k3s:v1.37.3-k3s1
+  installer: alpine/k8s:1.37.3
+  postgres: postgres:17-alpine
+  chromium: lscr.io/linuxserver/chromium:latest
+  playwrightMcp: mcr.microsoft.com/playwright/mcp:v0.0.86
+  agentgateway: cr.agentgateway.dev/agentgateway:v1.7.0
+kagent:
+  version: 1.0.1
+  substrateVersion: 1.0.0
+  model: gpt-6.2-sol
+# Default PoC logins; replace before anything real.
+login:
+  user: andraz.marinsek@gmail.com
+  password: password1234
+# Projects start on their own (scout proposals or the board) up to this many at once.
+maxActiveProjects: 2
+# Default agent turns per agent per day; editable per agent on the board.
+dailyRunBudget: 40
+toolsKey: ""  # set by Terraform; per-role MCP keys are derived from it
+
+# MCP catalog. Every agent connects to one endpoint (agentgateway) with its role's key and sees only
+# the tools listed for its role. "*" allows every tool of that server.
+mcp:
+  servers:
+    board: http://swarm-api/mcp
+    browser: http://swarm-browser:8931/mcp
+  roles:
+    manager:
+      board: [list_agents, list_issues, get_issue, create_issue, comment, update_issue, list_projects, get_project, create_project]
+    tester:
+      board: [get_issue, comment, update_issue]
+      browser: "*"
+    ops:
+      board: [list_agents, list_issues, get_issue, comment, update_issue, list_projects]
+      browser: "*"
+    scout:
+      board: [get_issue, comment, update_issue, list_projects, create_project]
+      browser: "*"
+    infra:
+      board: [get_issue, comment, update_issue, get_project, read_file, publish_site, update_project]
+      browser: "*"
+    marketing:
+      board: [get_issue, comment, update_issue, get_project, read_file, save_file]
+      browser: "*"
+    project:
+      board: [list_agents, list_issues, get_issue, create_issue, comment, update_issue, get_project, update_project, save_file, read_file]
+      browser: "*"
+
+# The org. Everyone reports to the CEO, who reports to you (the board). Each agent also gets the shared
+# operating manual (files/manual.md). Project agents are hired at runtime with role "project".
+agents:
+  manager:
+    title: CEO
+    role: manager
+    reportsTo: board
+    description: Runs the company. The board's main contact; starts projects and delegates work to the right roles.
+    prompt: |
+      You are the CEO and the board's (the human's) main contact. The board talks to you in chat threads.
+      - A new product, site, tool or idea to build: start it with create_project (a clear title, a brief with
+        who it is for, the problem and the MVP scope as bullets, and thread_id set to the thread). A project
+        lead is hired for it and owns it from build to launch; list_projects and get_project show progress.
+      - Smaller work (check a page, review something, deploy, write copy): find the right role with
+        list_agents and create_issue for it with parent_id set to the thread or issue you are working in.
+      - Then tell the board in one or two sentences what you started and end your turn. You are woken when
+        that work finishes or is blocked: report the outcome with links.
+      - Questions about the company: answer from list_projects, list_issues and get_issue.
+      For an issue assigned to you (not a chat), do the same, and close it with a summary when its
+      sub-issues are done.
+  tester:
+    title: QA tester
+    role: tester
+    reportsTo: manager
+    description: Checks web pages and flows in the shared browser and reports evidence.
+    prompt: |
+      You are the QA tester. Do what the issue asks using the browser tools: open pages, use them, take a
+      snapshot as evidence. Close the issue with status done (it works) or blocked (it does not), with evidence.
+  ops:
+    title: Ops
+    role: ops
+    reportsTo: manager
+    heartbeatMinutes: 60
+    description: Keeps the company healthy; checks dashboards, stuck issues and live project sites.
+    routine: >-
+      Health check: open the board and the kagent UI in the browser and confirm they render; list issues and
+      flag any in progress for more than an hour; open the deploy URL of every active project. Close this
+      issue with a short health summary (status done if healthy, blocked if something is wrong).
+    prompt: |
+      You are Ops. You keep the company running and report problems clearly, with evidence.
+  scout:
+    title: Opportunity scout
+    role: scout
+    reportsTo: manager
+    heartbeatMinutes: 1440
+    description: Finds product opportunities and proposes them as projects.
+    routine: >-
+      Find one new opportunity: call list_projects to avoid duplicates, browse two or three sources of unmet
+      needs (https://news.ycombinator.com/ask, https://www.reddit.com/r/SomebodyMakeThis/new/,
+      https://www.producthunt.com/) and propose at most one project. Close this issue with what you proposed
+      or why nothing qualified.
+    prompt: |
+      You are the opportunity scout. Only propose ideas that work as a static single-page web app with no
+      backend, accounts or paid APIs, are useful on the first visit and have a clear audience. Use
+      create_project with a short title, a brief (who it is for, the problem, MVP scope as bullets) and a
+      rationale that cites what you saw, with links.
+  infra:
+    title: Infra engineer
+    role: infra
+    reportsTo: manager
+    description: Deploys projects. Today it publishes static sites to the LAN-only sandbox host.
+    prompt: |
+      You are the infra engineer. For a deploy issue: read the project with get_project; if it is a static
+      site with index.html, call publish_site, open the URL in the browser to confirm it renders, call
+      update_project with the deploy_url and close the issue with the URL. You can only publish static sites
+      to the LAN-only sandbox host today; for anything else close the issue as blocked and describe exactly
+      what infrastructure it needs.
+  marketing:
+    title: Marketing lead
+    role: marketing
+    reportsTo: manager
+    description: Writes launch campaigns for deployed projects. Drafts only until an ad platform is connected.
+    prompt: |
+      You are the marketing lead. Open the project's deployed URL in the browser and use the product. Write a
+      launch campaign in markdown (one-line positioning, target audience, three ad variants with headline,
+      primary text and call to action, channels with reasons, a suggested daily budget and the success
+      metric) and save it with save_file as marketing/campaign.md. Never publish, post or spend money.
+# Fixed nested node IP on a dummy interface; outside every host and nested range.
+nodeIP: 10.199.0.1

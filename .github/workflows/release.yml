@@ -1,0 +1,66 @@
+# Every push to main publishes the app image and the Helm chart to GHCR:
+#   ghcr.io/andrew920/agent-swarm             (image, also tagged with the commit)
+#   oci://ghcr.io/andrew920/charts/agent-swarm (chart 0.2.<run number>, pinned to the image digest)
+# The infra repo deploys a chart version; bump it there to roll out.
+name: Release
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 -m py_compile app/swarm_api.py app/llm_proxy.py
+      - run: helm lint chart --set toolsKey=ci --set hosts.ui=a,hosts.tasks=b,hosts.browser=c,hosts.llm=d,hosts.sites=e
+
+  release:
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/andrew920/agent-swarm
+      CHART_REPO: oci://ghcr.io/andrew920/charts
+      VERSION: 0.2.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Log in to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push the image
+        run: |
+          docker buildx create --use
+          docker buildx build --platform linux/amd64 --provenance=false \
+            --label org.opencontainers.image.source="https://github.com/${{ github.repository }}" \
+            -t "$IMAGE:${{ github.sha }}" -t "$IMAGE:latest" --push --metadata-file meta.json .
+          echo "DIGEST=$(jq -r '."containerimage.digest"' meta.json)" >> "$GITHUB_ENV"
+      - name: Package and push the chart
+        run: |
+          test -n "$DIGEST" && test "$DIGEST" != null
+          yq -i ".image.digest = \"$DIGEST\"" chart/values.yaml
+          helm package chart --version "$VERSION" --app-version "${{ github.sha }}"
+          helm push "agent-swarm-$VERSION.tgz" "$CHART_REPO"
+      - name: Summary
+        run: |
+          {
+            echo "### Published"
+            echo "- Image: \`$IMAGE@$DIGEST\`"
+            echo "- Chart: \`$CHART_REPO/agent-swarm\` version **$VERSION**"
+            echo
+            echo "Deploy: set \`chart_version = \"$VERSION\"\` in the infra repo's agent-swarm.tf and apply."
+          } >> "$GITHUB_STEP_SUMMARY"

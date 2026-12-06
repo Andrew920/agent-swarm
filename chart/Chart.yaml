@@ -1,0 +1,5 @@
+apiVersion: v2
+name: agent-swarm
+description: Agent swarm - kagent + Agent Substrate agents in a nested k3s, with a chat board, agentgateway, LLM proxy and browser
+type: application
+version: 0.2.0
